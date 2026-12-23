@@ -1,5 +1,5 @@
 from modules.individual import Individual
-from modules.evo_alg.mapElites import algorithm, save, load, format_gen_log
+from modules.evo_alg.mapElites import algorithm, MAB, save, load, format_gen_log
 from modules.simulation.sim1 import sim, parallel_sim
 from multiprocessing.pool import Pool
 import numpy as np
@@ -89,6 +89,21 @@ if __name__=='__main__':
                 # rotate training seed every 10 gens (eval_seed stays fixed until curriculum advance)
                 if alg.gen > 0 and alg.gen % 10 == 0:
                     train_seed = int(np.random.randint(0, 100))
+                    # re-score archive elites on the new seed so no score outlives the seed it came from.
+                    # every 50 gens also rebuild the grid, since behaviour (and so the right cell) shifts with
+                    # the seed. in between, elites keep their cells. bandit state survives both.
+                    cells  = np.argwhere(np.isfinite(alg.archive.fit))
+                    elites = [alg.archive.get(r, c) for r, c in cells]
+                    if elites:
+                        elites, _ = simulator(elites, settings, Mpool, seed=train_seed)
+                        if alg.gen % 50 == 0:
+                            bandit = alg.bandit
+                            alg.reset(elites)
+                            alg.bandit = bandit
+                        else:
+                            for (r, c), e in zip(cells, elites):
+                                alg.archive.indv[r, c] = e
+                                alg.archive.fit[r, c]  = e.fitness
 
                 # propose networks          -> returns drone individuals + stats
                 tp0 = time.perf_counter()
@@ -128,33 +143,29 @@ if __name__=='__main__':
                     else:
                         progress = 0.0
 
-                    if progress_old is None:
-                        progress_old = progress
-
-                    print(f"  gate:       eval_progress {progress:.3f} (prev {progress_old:.3f})", flush=True)
+                    prev_str = 'none' if progress_old is None else f'{progress_old:.3f}'
+                    print(f"  gate:       eval_progress {progress:.3f} (prev {prev_str})", flush=True)
 
                     # absolute-delta plateau gate. 0.01 in log-fitness space ≈ 1% improvement
                     # in pre-log space (log(1.01) ≈ 0.01). robust to small progress_old values.
-                    if progress_old > 0 and (progress - progress_old) / progress_old < 0.01:
+                    # first check of a stage only records the baseline. no steps once length is maxed.
+                    if (progress_old is not None and progress_old > 0 and settings['length'] < MAX_LENGTH
+                            and (progress - progress_old) / progress_old < 0.01):
                         # update curriculum at pool end
-                        if settings['length'] < MAX_LENGTH:
-                            settings['length'] *= 1.05
+                        settings['length'] *= 1.05
                         # count progression; enable perturbations after the 2nd advance
                         settings['curriculum_progress'] += 1
                         if settings['curriculum_progress'] >= 2:
                             settings['perturbations'] = True
-                        # regenerate both seeds: train rotates, eval gets a fresh measuring stick for the new length
-                        train_seed = int(np.random.randint(0, 100))
+                        # eval gets a fresh measuring stick for the new length. the 50-gen rebuild at the top
+                        # of the next loop rotates train_seed and re-scores the elites on the new settings.
                         eval_seed  = int(np.random.randint(0, 100))
-                        # revalidate existing best drones at pool end
-                        elites = alg.archive.pop()
-                        elites, _ = simulator(elites, settings, Mpool, seed=train_seed)
-                        alg.reset(elites)
+                        alg.bandit = MAB(list(alg.bench.keys()))
 
                         # reset progress baseline so the next gate measures against the new stage
                         progress_old = None
 
-                        print(f"  -> curriculum transition: length={settings['length']:.2f}  progress={settings['curriculum_progress']}  perturbations={settings['perturbations']}  elites={len(elites)}  new train_seed={train_seed} eval_seed={eval_seed}", flush=True)
+                        print(f"  -> curriculum transition: length={settings['length']:.2f}  progress={settings['curriculum_progress']}  perturbations={settings['perturbations']}  new eval_seed={eval_seed}", flush=True)
                     else:
                         progress_old = progress
 

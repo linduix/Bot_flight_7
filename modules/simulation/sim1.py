@@ -694,7 +694,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
 
     if log_per_tick:
         # trim to actual ticks executed (in case loop exited early via all-crashed break)
-        stats_out['tick_fit']        = tick_fit        [:, :, :total_ticks]
+        stats_out['tick_fit']             = tick_fit        [:, :, :total_ticks]
         stats_out['tick_track']           = tick_track          [:, :, :total_ticks]
         stats_out['tick_effort']          = tick_effort         [:, :, :total_ticks]
         stats_out['tick_scale']           = tick_scale          [:, :, :total_ticks]
@@ -733,6 +733,7 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
         if i+1 == cpus:
             chunk = indivs[start: ]
         else:
+    cpus = min(cpus, len(indivs))  # never hand a worker an empty chunk
             end   = (i+1) * chunk_size
             chunk = indivs[start: end]
         chunks.append(chunk)
