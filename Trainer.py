@@ -3,7 +3,9 @@ from modules.evo_alg.mapElites import algorithm, MAB, save, load, format_gen_log
 from modules.simulation.sim1 import sim, parallel_sim
 from multiprocessing.pool import Pool
 import numpy as np
+import argparse
 import tomllib
+import shutil
 import os
 import time
 import signal
@@ -48,9 +50,19 @@ save_path = os.path.join('data', 'MAP_Checkpoint.pkl')
 RESOLUTION = 10
 MAX_LENGTH = 75
 
+# difficulty a fresh run starts at; --reset-difficulty returns a loaded run to it
+START_SETTINGS = {'limit': 10.0, 'length': 10.0, 'perturbations': False, 'curriculum_progress': 0}
+
 if __name__=='__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--reset-difficulty', action='store_true',
+                        help='one-time: back up the checkpoint, then restart the curriculum from its easiest '
+                             'stage, keeping drones, generation and seeds')
+    args = parser.parse_args()
+
     # load save
-    if os.path.isfile(save_path):
+    has_save = os.path.isfile(save_path)
+    if has_save:
         archive, gen, settings, seed = load(save_path)
         alg = algorithm(resolution=RESOLUTION)
         alg.archive = archive
@@ -59,7 +71,7 @@ if __name__=='__main__':
 
     else:
         alg = algorithm(resolution=RESOLUTION)
-        settings  = {'limit': 10.0, 'length': 10.0, 'perturbations': False, 'curriculum_progress': 0}
+        settings  = dict(START_SETTINGS)
         seed = (int(np.random.randint(0, 100)), int(np.random.randint(0, 100)))
 
     train_seed, eval_seed = seed
@@ -79,6 +91,28 @@ if __name__=='__main__':
     # load checkpoint
     # create Mp Pool
     with Pool(initializer=_worker_init) as Mpool:
+        # one-time difficulty reset. runs before the try below, so Ctrl+C here leaves the checkpoint as it was.
+        if args.reset_difficulty and has_save:
+            root, ext = os.path.splitext(save_path)
+            backup = f"{root}_backup_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+            shutil.copy2(save_path, backup)
+            print(f'Checkpoint backed up to {backup}', flush=True)
+
+            settings.update(START_SETTINGS)
+            # saved scores come from the old difficulty: re-score every elite in its own cell
+            cells  = np.argwhere(np.isfinite(alg.archive.fit))
+            elites = [alg.archive.get(r, c) for r, c in cells]
+            if elites:
+                elites, _ = simulator(elites, settings, Mpool, seed=train_seed)
+                for (r, c), e in zip(cells, elites):
+                    alg.archive.indv[r, c] = e
+                    alg.archive.fit[r, c]  = e.fitness
+            # save now so the reset sticks and later starts continue from it without the flag
+            save(save_path, alg, settings, (train_seed, eval_seed))
+            print(f"Difficulty reset: length={settings['length']:.2f}, {len(elites)} drones re-scored (gen {alg.gen})", flush=True)
+        elif args.reset_difficulty:
+            print('No checkpoint to reset, starting fresh', flush=True)
+
         # generate simulation seed pool
         try:
             run = True
