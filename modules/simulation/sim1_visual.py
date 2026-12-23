@@ -232,7 +232,8 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
 
     # nested-headroom score knobs (mirror sim1.py; both in [0,1]).
     LAMBDA_BRIDGE = 0.7  # fraction of the (1-prox) distance headroom tracking may fill
-    MU_BRIDGE     = 0.2  # fraction of the (1-track) tracking headroom effort may fill
+    MU_BRIDGE     = 0.30  # fraction of the (1-track) tracking headroom effort may fill
+    TAU_EFFORT    = 0.35  # s, time over which effort asks for leftover velocity error to be closed
 
     # scale shape: f(x) = 1/(K·(x+A)) − A, mirrors sim1.py.
     SCALE_A = 1.0 / 15.0
@@ -290,6 +291,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
     arangeS  = np.arange(S)
     prev_los = None
     prev_vel = None
+    prev_ideal_vel = None
 
     # single-pole EMAs over the score components (mirrors sim1.py). effort uses a long K=16
     # window, tracking a tight K=4 window (noisy velocity error, but responsive). both
@@ -472,7 +474,12 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         # per-tick impulse capacity = max_a * dt (mirrors sim1.py; slew factor dropped).
         dv = max_a * dt
 
-        err_v    = ideal_vel - v_free
+        # follow this tick's change in ideal_vel right away, close leftover velocity error over
+        # TAU_EFFORT seconds, and hold against gravity.
+        if prev_ideal_vel is None:
+            prev_ideal_vel = ideal_vel
+        err_v    = (ideal_vel - prev_ideal_vel) + (prev_ideal_vel - prev_vel) * (dt / TAU_EFFORT) + 9.81j * dt
+        prev_ideal_vel = ideal_vel
         err_mag  = np.abs(err_v)
         err_unit = err_v / (err_mag + eps)
 

@@ -324,6 +324,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # nested-headroom score knobs (both in [0,1]; keep <1 for the [0,1] bound + no-veto).
     LAMBDA_BRIDGE = 0.95  # fraction of the (1-prox) distance headroom tracking may fill
     MU_BRIDGE     = 0.30  # fraction of the (1-track) tracking headroom effort may fill
+    TAU_EFFORT    = 0.35  # s, time over which effort asks for leftover velocity error to be closed
 
     # scale shape: f(x) = 1/(K·(x+A)) − A   where x = dist/L (normalized).
     # constants chosen so f(0)=1, f(1)=0, f(0.2)=0.2 — packs the dynamic range
@@ -335,6 +336,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # prenitialize values
     prev_los   = None
     prev_vel   = None
+    prev_ideal_vel = None
     # single-pole EMAs over the score components, both seeded at 1.0 so a startup transient
     # doesn't punish a smooth controller. effort uses a long K=16 window; tracking a tight
     # K=4 window — velocity error is noisy and needs smoothing, but a short horizon keeps it
@@ -523,7 +525,12 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         # delivers its full impulse, so the slew factor under-budgeted the ideal ~6x.
         dv = max_a * dt
 
-        err_v    = ideal_vel - v_free
+        # follow this tick's change in ideal_vel right away, close leftover velocity error over
+        # TAU_EFFORT seconds, and hold against gravity.
+        if prev_ideal_vel is None:
+            prev_ideal_vel = ideal_vel
+        err_v    = (ideal_vel - prev_ideal_vel) + (prev_ideal_vel - prev_vel) * (dt / TAU_EFFORT) + 9.81j * dt
+        prev_ideal_vel = ideal_vel
         err_mag  = np.abs(err_v)
         err_unit = err_v / (err_mag + eps)
 
@@ -726,6 +733,7 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
         ticks_per_drone = -1  # sentinel -> sim() records every tick
 
     # create the chunks
+    cpus = min(cpus, len(indivs))  # never hand a worker an empty chunk
     chunk_size = len(indivs) // max(cpus, 1)
     chunks = []
     for i in range(cpus):
@@ -733,7 +741,6 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
         if i+1 == cpus:
             chunk = indivs[start: ]
         else:
-    cpus = min(cpus, len(indivs))  # never hand a worker an empty chunk
             end   = (i+1) * chunk_size
             chunk = indivs[start: end]
         chunks.append(chunk)
