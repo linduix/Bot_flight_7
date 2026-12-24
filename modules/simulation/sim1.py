@@ -52,6 +52,10 @@ def approach_speed(dist, los_u, drone_conf):
 # 6. t1 thrust level + i * t2 thrust level (each clipped to [0, 1], fraction of th_force)
 state = [0+0j, 0+0j, 0, 0, 0, 0, 0+0j]
 
+def unit_vec(angle: np.ndarray) -> np.ndarray:
+    # same as np.exp(1j * angle), but numpy's complex exp is several times slower
+    return np.cos(angle) + 1j * np.sin(angle)
+
 # physics state matrix + actions matrix -> updated state
 def physics_update(dt, state: np.ndarray, actions: np.ndarray, drone_conf: dict):
     assert state.ndim   == 3, f"state must be 3D (n, state, S), got shape {state.shape}"
@@ -89,8 +93,8 @@ def physics_update(dt, state: np.ndarray, actions: np.ndarray, drone_conf: dict)
     thrust2 = cur_t2 * drone_conf['th_force']
 
     # vector
-    thrust1dir: np.ndarray = 1j * np.exp(1j * state[:, 4, :])
-    thrust2dir: np.ndarray = 1j * np.exp(1j * state[:, 5, :])
+    thrust1dir: np.ndarray = 1j * unit_vec(state[:, 4, :].real)
+    thrust2dir: np.ndarray = 1j * unit_vec(state[:, 5, :].real)
     F1 = thrust1 * thrust1dir
     F2 = thrust2 * thrust2dir
     F = F1 + F2
@@ -108,7 +112,7 @@ def physics_update(dt, state: np.ndarray, actions: np.ndarray, drone_conf: dict)
     state[:, 2, :] += state[:, 3, :] * dt # ang rotation
 
     # translation
-    F_world = F * np.exp(1j * state[:, 2, :])
+    F_world = F * unit_vec(state[:, 2, :].real)
     acc: np.ndarray = F_world / drone_conf['M'] - 9.81j
 
     vel: np.ndarray = acc * dt
@@ -419,7 +423,9 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         angle        = state_matrix[:, 2, :].real # type:ignore
         target       = tick_pos[arangeS, ticks]
         delta_world  = target - state_matrix[:, 0, :]
-        delta_local  = delta_world * np.exp(-1j * angle)
+        cos_a, sin_a = np.cos(angle), np.sin(angle)
+        to_body      = cos_a - 1j * sin_a          # world -> body rotation, reused below
+        delta_local  = delta_world * to_body
 
         # --- target geometry ---
         dist  = np.abs(delta_world)                # range (magnitude)
@@ -433,14 +439,14 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         prev_los = los_u
 
         # --- self velocity (local) ---
-        vel = state_matrix[:, 1, :] * np.exp(-1j * angle)
+        vel = state_matrix[:, 1, :] * to_body
         vel_mag = np.abs(vel)
         vel_u   = vel / (vel_mag + eps)
 
         # --- relative velocity (drone - target, local) ---
         prev_ticks  = np.maximum(ticks - 1, 0)
         v_target    = (target - tick_pos[arangeS, prev_ticks]) / dt
-        v_target_local = v_target * np.exp(-1j * angle)
+        v_target_local = v_target * to_body
         rel_vel = vel - v_target_local
         relvel_mag = np.abs(rel_vel)
         relvel_u   = rel_vel / (relvel_mag + eps)
@@ -449,7 +455,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         vel_world = state_matrix[:, 1, :].copy()   # copy: state_matrix is mutated in place next tick
         if prev_vel is None:
             prev_vel = vel_world
-        net_acc = ((vel_world - prev_vel) / dt) * np.exp(-1j * angle)
+        net_acc = ((vel_world - prev_vel) / dt) * to_body
         acc_mag = np.abs(net_acc)
         acc_u   = net_acc / (acc_mag + eps)
 
@@ -459,7 +465,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         tti_obs = np.tanh(tti_raw / 10.0)
 
         # --- guidance accel commands: ZEM/ZEV at t_go = tti_raw w/ gravity -> PN form, mag-capped ---
-        grav_body = (-1j * drone_conf['G']) * np.exp(-1j * angle)  # world gravity -> body frame
+        grav_body = (-1j * drone_conf['G']) * to_body  # world gravity -> body frame
         zem = delta_local - (rel_vel * tti_raw + 0.5 * grav_body * tti_raw ** 2)
         zev = v_target_local - (vel + grav_body * tti_raw)
         zem_a = zem / (tti_raw ** 2 + eps)
@@ -485,7 +491,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
             acc_mag, acc_u.real, acc_u.imag,
             zema_mag, zema_u.real, zema_u.imag,
             zeva_mag, zeva_u.real, zeva_u.imag,
-            np.sin(angle), np.cos(angle), ang_vel,
+            sin_a, cos_a, ang_vel,
             t1_ang, t2_ang, t1_thrust, t2_thrust,
         ], axis=1) # have to have 3 dim for forward pass (N, inputs, S)
 
