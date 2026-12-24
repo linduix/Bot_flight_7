@@ -1,3 +1,8 @@
+import os
+# one math thread per process: the pool already runs one worker per core.
+# numpy reads this once, on first import, so it has to stay above every other import.
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+
 from modules.individual import Individual
 from modules.evo_alg.mapElites import algorithm, MAB, save, load, format_gen_log
 from modules.simulation.sim1 import sim, parallel_sim
@@ -7,7 +12,6 @@ import numpy as np
 import argparse
 import tomllib
 import shutil
-import os
 import time
 import signal
 

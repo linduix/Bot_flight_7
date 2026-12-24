@@ -762,18 +762,9 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     if full_buffer:
         ticks_per_drone = -1  # sentinel -> sim() records every tick
 
-    # create the chunks
-    cpus = min(cpus, len(indivs))  # never hand a worker an empty chunk
-    chunk_size = len(indivs) // max(cpus, 1)
-    chunks = []
-    for i in range(cpus):
-        start = i * chunk_size
-        if i+1 == cpus:
-            chunk = indivs[start: ]
-        else:
-            end   = (i+1) * chunk_size
-            chunk = indivs[start: end]
-        chunks.append(chunk)
+    # one group per core
+    chunk_size = -(-pop // cpus)  # ceil div
+    chunks = [indivs[i:i + chunk_size] for i in range(0, pop, chunk_size)]
 
     args = [(chunk, settings, seed, ticks_per_drone) for chunk in chunks]
     chunk_results = Mpool.starmap(sim, args)
@@ -788,8 +779,9 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     S_val = None
     for indvs, stat in chunk_results:
         scored.extend(indvs)
-        stats['fit_mean']   += stat['fit_mean']
-        stats['fit_velo']   += stat['fit_velo']
+        # weighted by group size, since the last group can be smaller
+        stats['fit_mean']   += stat['fit_mean'] * len(indvs) / pop
+        stats['fit_velo']   += stat['fit_velo'] * len(indvs) / pop
         stats['fit_max' ] =  max(stats['fit_max' ], stat['fit_max' ])
         per_fit_all    .append(stat['per_fit'])
         per_fit_raw_all.append(stat['per_fit_raw'])
@@ -825,9 +817,6 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     #         print(f"    ds = s'-s  = {sn - s}")
     #     all_zero = (buf == 0).all(axis=1).sum()
     #     print(f"  fully-zero rows: {all_zero}/{buf.shape[0]}  (should be 0 if every slot was written)")
-
-    stats['fit_mean']   /= cpus
-    stats['fit_velo']   /= cpus
 
     # global top 10 by per-drone SE-fitness (matches selection); report their raw component means
     per_fit     = np.concatenate(per_fit_all)        # SE form

@@ -37,8 +37,9 @@ class brain():
             shaped_b = [np.reshape(ind.biases[bias_start:bias_end], (out))           for ind in individuals]
 
             # combine to 3d matrix for layer i
-            self.weights.append(np.stack(shaped_w))
-            self.biases.append( np.stack(shaped_b))
+            # float32: mutation noise turns genomes into float64, which makes the matmuls slower
+            self.weights.append(np.stack(shaped_w).astype(np.float32))
+            self.biases.append( np.stack(shaped_b).astype(np.float32))
 
             # move pointer
             weight_start = weight_end
