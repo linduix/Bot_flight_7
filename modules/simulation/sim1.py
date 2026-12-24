@@ -104,8 +104,17 @@ def physics_update(dt, state: np.ndarray, actions: np.ndarray, drone_conf: dict)
 
     return state
 
+# shortest course in every batch; matches the length the curriculum starts at
+MIN_LENGTH = 10.0
+
+def trial_lengths(length, S) -> np.ndarray:
+    # spread the S trials evenly from MIN_LENGTH up to the curriculum length, so close
+    # shadowing on short courses keeps being scored as the curriculum grows.
+    return np.linspace(min(MIN_LENGTH, length), length, S)
+
 def gen_target_chain(length, limit, dt, rng, S, base_S=16) -> np.ndarray:
     # purpose: to map every tick in sim to the position of target after touch.
+    # length: one chain length for all trials, or an array with one per trial (S,).
     # all rng draws are sized to `base_S` (default 16, matching sim1.py's training S) so
     # the rng state advances identically regardless of the actual S requested. trials
     # 0..S-1 are then byte-identical across callers that request different S values
@@ -154,7 +163,7 @@ def gen_target_chain(length, limit, dt, rng, S, base_S=16) -> np.ndarray:
 
     # normalize --------------------------------------------------------------
     # motion fills n_segments / n_points of the timeline (origin->wp1 is non-moving)
-    lengths = length * lengths                         # (S, segments + 1)
+    lengths = np.reshape(length, (-1, 1)) * lengths    # (S, segments + 1)
     times   = ((n_segments - 1) / n_points) * limit * times  # (S, segments)
 
     # gen segment pos boundaries, n_segments -> n_points boundaries
@@ -245,7 +254,8 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # initialize targets
     rng = np.random.default_rng(seed)
     # get the target position every tick
-    tick_pos: np.ndarray = gen_target_chain(settings['length'], settings['limit'], dt, rng, S, base_S=S).astype(np.complex64)
+    lengths = trial_lengths(settings['length'], S)      # (S,) chain length per trial
+    tick_pos: np.ndarray = gen_target_chain(lengths, settings['limit'], dt, rng, S, base_S=S).astype(np.complex64)
 
     # init brain
     Brain = brain(individuals)
@@ -290,7 +300,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     toggle  = np.zeros((N, S), dtype=bool) # tracks initial touch to start chain
     ticks   = np.zeros((N, S), dtype=int) # ticks since touched
     crashed = np.zeros((N, S), dtype=bool) # latched flag: drone has flown out of bounds; zeros all future fitness
-    crash_dist = 1.5 * settings['length']  # crash threshold: 1.5x chain length away from target
+    crash_dist = 1.5 * lengths  # (S,) crash threshold: 1.5x the trial's chain length away from target
     # first-crash tick per (drone, seed). T_max sentinel = never crashed. used to drop
     # post-crash tuples from the replay buffer while keeping pre-crash ones.
     crash_tick = np.full((N, S), T_max, dtype=np.int32) if (ticks_per_drone > 0 or full_buffer) else None
@@ -331,7 +341,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # into the hover regime (first 20% of L) so trained drones don't saturate at 1.
     SCALE_A = 1.0 / 15.0     # ≈ 0.0667
     SCALE_K = 225.0 / 16.0   # = 14.0625
-    inv_L   = 1.0 / settings['length']
+    inv_L   = (1.0 / lengths).astype(np.float32)   # (S,) closeness is scaled by each trial's own length
 
     # prenitialize values
     prev_los   = None
