@@ -4,6 +4,8 @@ Messages are plain arrays and JSON (never pickle), so receiving one cannot run c
 """
 import io
 import json
+import os
+import socket
 import subprocess
 import time
 
@@ -93,7 +95,7 @@ class Broadcaster:
 
 class Listener:
     """Viewer side. host 'local' = trainer on this computer, else a name from your ssh config."""
-    RETRY = 5.0   # s between attempts to reopen a dropped tunnel
+    RETRY = 5.0   # s between checks on a missing tunnel
 
     def __init__(self, host, layers):
         import zmq
@@ -101,11 +103,11 @@ class Listener:
         self.host   = host
         self.layers = layers
         self.tunnel = None
+        self.shared = False     # another viewer's tunnel is already open, use that one
         self.retry_at = 0.0
         self.error  = None      # why the last message couldn't be used
         port = TRAINER_PORT if host == 'local' else TUNNEL_PORT
-        if host != 'local':
-            self._open_tunnel()
+        self._keep_tunnel()
         self.sock = zmq.Context.instance().socket(zmq.SUB)
         self.sock.setsockopt(zmq.LINGER, 0)
         self.sock.setsockopt(zmq.CONFLATE, 1)            # keep only the newest message
@@ -113,27 +115,36 @@ class Listener:
         self.sock.setsockopt(zmq.SUBSCRIBE, b'')
         self.sock.connect(f'tcp://127.0.0.1:{port}')
 
-    def _open_tunnel(self):
-        # raises FileNotFoundError when ssh isn't installed
+    def _keep_tunnel(self):
+        # open the tunnel, or reopen it after a drop. raises FileNotFoundError when ssh isn't installed
+        if self.host == 'local' or (self.tunnel is not None and self.tunnel.poll() is None):
+            return
+        now = time.monotonic()
+        if now < self.retry_at:
+            return
+        self.retry_at = now + self.RETRY
+        with socket.socket() as s:
+            if os.name != 'nt':     # on Windows this option would hide a port that is in use
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(('127.0.0.1', TUNNEL_PORT))
+                self.shared = False
+            except OSError:
+                self.shared = True
+                return
         self.tunnel = subprocess.Popen([
             'ssh', '-N',
             '-o', 'ExitOnForwardFailure=yes',
             '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',  # notice a dead link
             '-o', 'LogLevel=ERROR',      # no line per retry while the trainer is off
             '-L', f'127.0.0.1:{TUNNEL_PORT}:127.0.0.1:{TRAINER_PORT}', self.host])
-        self.retry_at = 0.0
 
     def tunnel_down(self):
-        return self.tunnel is not None and self.tunnel.poll() is not None
+        return not self.shared and self.tunnel is not None and self.tunnel.poll() is not None
 
     def poll(self):
         """Newest (featured, sector_coords, stats), or None. Never waits."""
-        if self.tunnel_down():
-            now = time.monotonic()
-            if self.retry_at == 0.0:
-                self.retry_at = now + self.RETRY
-            elif now >= self.retry_at:
-                self._open_tunnel()
+        self._keep_tunnel()
         try:
             raw = self.sock.recv(self.zmq.NOBLOCK)
         except self.zmq.Again:

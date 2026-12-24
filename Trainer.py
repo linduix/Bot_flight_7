@@ -167,7 +167,9 @@ if __name__=='__main__':
 
                 live.send(alg.archive.indv, {
                     'gen': int(alg.gen), 'gen_time': float(elapsed), 'length': float(settings['length']),
-                    'best': float(np.max(alg.archive.fit)), 'coverage': float(update_stats['coverage'])})
+                    'best': float(np.max(alg.archive.fit)), 'coverage': float(update_stats['coverage']),
+                    'limit': float(settings['limit']), 'perturbations': bool(settings['perturbations']),
+                    'seed': int(train_seed)})
 
                 # pool transition branch:
                 if alg.gen % 50 == 0:
