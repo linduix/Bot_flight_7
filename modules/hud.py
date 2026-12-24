@@ -12,7 +12,6 @@ CARD   = (36, 36, 36)      # 16 lighter than BG
 RAISED = (58, 58, 58)      # buttons and empty bars
 WHITE  = (255, 255, 255)
 ORANGE, BLUE, GREEN, RED = (255, 170, 45), (20, 160, 240), (50, 205, 85), (255, 85, 80)
-PURPLE = (165, 120, 255)
 
 SS     = 4                 # draw size / screen size
 SHADOW = 10                # px of soft shadow around a card

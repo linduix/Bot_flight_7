@@ -39,9 +39,7 @@ WINDOW  = 200                                # generations in the sliding graph
 SIDE, MARGIN = 232, 16                       # width of the side cards, gap to the window's edge
 VECTORS = (('Ideal velocity', (230, 90, 220)), ('Velocity', (80, 200, 255)),
            ('Ideal thrust', (255, 170, 40)), ('Actual thrust', (255, 80, 80)))
-# the last one isn't earned: it's the closeness lost by not sitting calmly on a still target
-SPLIT   = (('Closeness', hud.BLUE), ('Holding still', hud.PURPLE), ('Track', hud.ORANGE), ('Effort', hud.GREEN),
-           ('Lost to wobble', hud.RED))
+SPLIT   = (('Closeness', hud.BLUE), ('Track', hud.ORANGE), ('Effort', hud.GREEN))
 
 
 class Relay:
@@ -96,16 +94,12 @@ def fly(brains, settings, seed, **info):
     state = np.stack([pos, vel, angle, obs[..., 22], obs[..., 23], obs[..., 24],
                       obs[..., 25] + 1j * obs[..., 26]], axis=-1).astype(np.complex64)
 
-    # what each part added to the score, with the constants of sim1.py's FINAL score. effort and
-    # wobble are what remains: effort of the points earned by flying, wobble of the closeness.
-    near   = stats['tick_scale'] * stats['tick_discount']
+    # what each part added to the score, with the constants of sim1.py's FINAL score
+    near   = 0.80 * stats['tick_scale'] * stats['tick_discount']
     flying = 0.95 * (1 - near / DT)
-    track, effort = stats['tick_track'], stats['tick_effort']
-    effort = flying * 0.30 * (1 - track / DT) * effort
-    track  = flying * track
-    wobble = near - (stats['tick_fit'] - track - effort)
-    at_stake = near * 0.4 * np.exp(-(np.abs(v_target) / 0.5) ** 2)       # closeness that needs calm
-    split = np.cumsum([near - at_stake, at_stake - wobble, track, effort, wobble], axis=3)
+    track  = flying * 0.70 * stats['tick_track']
+    effort = flying * 0.30 * stats['tick_effort']
+    split = np.cumsum([near, track, effort], axis=3)
     kept  = np.where(crashed < T, 0, split[..., -1])               # a crash scores 0 for the whole course
 
     return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'v_target': v_target[:, :, :K],

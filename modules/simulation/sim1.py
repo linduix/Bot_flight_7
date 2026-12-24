@@ -349,13 +349,11 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     floor = 0.5    # hover tolerance for the tracking scale, m/s
     effort_floor = 0.05 * max_a * dt  # 5% of the dv budget; min divisor so near-zero err_v doesn't demand impossible precision
 
-    # nested-headroom score knobs (both in [0,1]; keep <1 for the [0,1] bound + no-veto).
-    LAMBDA_BRIDGE = 0.95  # fraction of the (1-prox) distance headroom tracking may fill
-    MU_BRIDGE     = 0.30  # fraction of the (1-track) tracking headroom effort may fill
-    HOLD_COEF     = 0.4   # share of closeness that must be earned by sitting still on a still target
-    HOLD_DIST     = 0.3   # m, how near counts as on the target. real meters, not scaled by course length
-    HOLD_SPEED    = 0.5   # m/s, how slow a target counts as still
-    HOLD_SPIN     = 1.0   # rad/s, spin that halves the steadiness
+    # score weights. closeness comes first, track and effort share the room it leaves.
+    NEAR_CAP      = 0.80  # most of the score closeness can earn. the rest is always left for flying well
+    LAMBDA_BRIDGE = 0.95  # fraction of the room left by closeness that track and effort may fill
+    TRACK_SHARE   = 0.70  # track's share of the bridge
+    EFFORT_SHARE  = 0.30  # effort's share of the bridge. the two shares add up to 1
     TAU_EFFORT    = 0.35  # s, time over which effort asks for leftover velocity error to be closed
 
     # scale shape: f(x) = 1/(K·(x+A)) − A   where x = dist/L (normalized).
@@ -575,35 +573,28 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         effort_err = np.abs(actual_dv - ideal_effort)
         effort_raw = np.clip(1.0 - (effort_err / effort_divisor) ** 2, 0.0, 1.0)
 
-        # single-pole EMA over the RAW effort score (criticality gate removed — the
-        # nested-headroom (1-track) factor below now gates when effort matters).
+        # single-pole EMA over the RAW effort score (no gate: effort pays the
+        # same however good the tracking is).
         ema_effort = alpha_effort * effort_raw + (1.0 - alpha_effort) * ema_effort
         effort = ema_effort
 
-        # FINAL score = nested-headroom priority cascade: distance > tracking > effort.
-        # prox is the floor; tracking may spend only the (1-prox) distance headroom;
-        # effort may spend only the (1-track) sub-headroom inside that. closeness is
-        # never vetoed. per-tick score stays in [0,1], = 1 only at the target (prox=1), and
-        # on a still target only when holding steady. ------------------------
+        # FINAL score = closeness first, then a fixed blend of tracking and effort.
+        # closeness earns up to NEAR_CAP; the bridge (70% track, 30% effort) may fill
+        # LAMBDA_BRIDGE of whatever closeness leaves open, so flying well matters most far
+        # out and still counts on the target. closeness is never vetoed. per-tick score
+        # stays in [0,1]; the most a drone can earn is 0.99 (on target, perfect bridge). ---
         x_norm = dist * inv_L
         prox = np.maximum(0.0, 1.0 / (SCALE_K * (x_norm + SCALE_A)) - SCALE_A)
 
-        bridge = track + MU_BRIDGE * (1.0 - track) * effort
-        # time-pressure discount applied to PROXIMITY ONLY. bridge fills the (1 - prox_eff)
-        # headroom so the cascade stays in [0,1] and bridge gains headroom as prox decays:
+        bridge = TRACK_SHARE * track + EFFORT_SHARE * effort
+        # time-pressure discount applied to PROXIMITY ONLY. bridge fills the (1 - near)
+        # headroom so the score stays in [0,1] and bridge gains headroom as prox decays:
         # the static closeness floor bleeds away, but tracking the guidance law (which
         # points at the target whenever you're outside it) remains fully paid. removes the
         # pre-touch hover-near-target exploit without vetoing legitimate proximity.
         prox_eff = prox * discount
-        # HOLD: closeness is nearly flat close in, so wobbling on the target used to cost almost nothing.
-        # while the target is still, HOLD_COEF of closeness is paid only for being right on it AND steady:
-        # on its ideal velocity (track), thrust holding against gravity (effort), not spinning.
-        # being nearer never pays less than being further away, so there's no reason to stay out.
-        still    = np.exp(-(np.abs(v_target) / HOLD_SPEED) ** 2)
-        on_spot  = np.exp(-(dist / HOLD_DIST) ** 2)
-        steady   = 0.5 * (track + effort) / (1.0 + (ang_vel / HOLD_SPIN) ** 2)
-        held     = prox_eff * (1.0 - HOLD_COEF * still * (1.0 - on_spot * steady))
-        score    = held + LAMBDA_BRIDGE * (1.0 - prox_eff) * bridge
+        near     = NEAR_CAP * prox_eff
+        score    = near + LAMBDA_BRIDGE * (1.0 - near) * bridge
         fitness_velo += dt * score                          # (N, S) final fitness
         track_velo   += dt * track                          # ema-smoothed track quality (undiscounted)
         effort_velo  += dt * effort                         # ema-smoothed effort quality (undiscounted)

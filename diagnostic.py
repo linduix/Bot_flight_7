@@ -88,16 +88,20 @@ if __name__ == "__main__":
     effort_signal   = tick_effort  [best_d, best_s] / dt   # ema'd effort quality
     discount_signal = tick_discount[best_d, best_s]        # already a [0,1] factor, not dt-scaled
 
-    # nested-headroom gating (keep LAMBDA/MU in sync with sim1.py). pre-gate = the
+    # score contributions (keep the constants in sync with sim1.py). pre-gate = the
     # component's raw quality in [0,1] (what it achieved); post-gate = its actual
-    # additive contribution to the per-tick score after the headroom leverage:
-    #   score = prox + LAMBDA(1-prox)*track + LAMBDA*MU(1-prox)(1-track)*effort
+    # additive contribution to the per-tick score in the room closeness leaves:
+    #   near  = NEAR_CAP * prox * discount
+    #   score = near + LAMBDA(1-near) * (TRACK_SHARE*track + EFFORT_SHARE*effort)
+    NEAR_CAP      = 0.80
     LAMBDA_BRIDGE = 0.95
-    MU_BRIDGE     = 0.30
+    TRACK_SHARE   = 0.70
+    EFFORT_SHARE  = 0.30
+    room        = LAMBDA_BRIDGE * (1.0 - NEAR_CAP * scale_signal * discount_signal)
     track_pre   = track_signal
-    track_post  = LAMBDA_BRIDGE * (1.0 - scale_signal) * track_signal
+    track_post  = room * TRACK_SHARE * track_signal
     effort_pre  = effort_signal
-    effort_post = LAMBDA_BRIDGE * MU_BRIDGE * (1.0 - scale_signal) * (1.0 - track_signal) * effort_signal
+    effort_post = room * EFFORT_SHARE * effort_signal
 
     cum_fit  = np.cumsum(fit_signal)
     time     = np.arange(T) * dt
