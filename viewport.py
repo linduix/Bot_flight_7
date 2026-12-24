@@ -5,7 +5,11 @@
     python viewport.py --live NAME     trainer on a server named in your ssh config
 
 Flights come from sim1.sim itself and are only played back here, so what you see and the
-scores on screen are what training computes, not a copy of it.
+scores on screen are what training computes, not a copy of it. When a new generation arrives, the
+rest of the current flight is flown again with the new brains, from where the drones are now.
+
+Every button also has a key: left/right course, 1/2/3 camera (F cycles), V vectors, G other
+drones, T random courses, S speed, H graph's last 200 generations or all since opening, ESC quit.
 """
 import os
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
@@ -19,22 +23,48 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pygame as pg
 
+import modules.hud as hud
+import modules.simulation.sim1 as sim1
 import modules.simulation.sim1_visual as vis
-from modules.simulation.sim1 import sim, gen_target_chain, trial_lengths, get_drone_conf, config_path
+from modules.batch_brain import brain
+from modules.simulation.sim1 import sim, approach_speed, gen_target_chain, trial_lengths, get_drone_conf, config_path
 from modules.evo_alg.mapElites import load_alg
 from modules.live import Listener, pick_featured
-from showcase import draw_live_status, draw_sector_viz
 
 DT = 0.016   # sim1.py's time step
 ZOOM = vis.METERS_TO_PIXELS                  # pixels per meter in the two follow cameras
-CAMERAS = ('drone', 'target', 'whole course')   # F cycles through these
+CAMERAS = ('Drone', 'Target', 'Whole course')
+SPEEDS  = (1, 2, 0.25, 0.5)
+WINDOW  = 200                                # generations in the sliding graph
+SIDE, MARGIN = 232, 16                       # width of the side cards, gap to the window's edge
+VECTORS = (('Ideal velocity', (230, 90, 220)), ('Velocity', (80, 200, 255)),
+           ('Ideal thrust', (255, 170, 40)), ('Actual thrust', (255, 80, 80)))
+# the last one isn't earned: it's the closeness lost by not sitting calmly on a still target
+SPLIT   = (('Closeness', hud.BLUE), ('Holding still', hud.PURPLE), ('Track', hud.ORANGE), ('Effort', hud.GREEN),
+           ('Lost to wobble', hud.RED))
 
 
-def fly(featured, settings, seed):
-    """Run training's sim and return every drone's flight on every course.
+class Relay:
+    """Stands in for sim1's network and hands over to newer brains at set ticks."""
+    def __init__(self, brains):
+        self.turns = [(start, brain(drones)) for start, drones, _ in brains]
+        self.tick  = 0
 
+    def forward(self, obs, **kwargs):
+        net = [net for start, net in self.turns if start <= self.tick][-1]
+        self.tick += 1
+        return net.forward(obs, **kwargs)
+
+
+def fly(brains, settings, seed, **info):
+    """Run training's sim and return every drone's flight on every course, plus info.
+
+    brains: [(first tick, drones, generation), ...]. The sim is repeatable, so adding brains that
+    start at tick k changes nothing before k: the drones keep their position and speed.
     Arrays are indexed [drone, course, tick]. Runs in a helper process, so the window stays smooth.
     """
+    sim1.brain = lambda _: Relay(brains)
+    featured   = brains[-1][1]
     featured, stats = sim(featured, settings, seed=seed, ticks_per_drone=-1, log_per_tick=True)
     rel = stats['tick_rel']                              # drone - target
     N, S, T = rel.shape
@@ -66,13 +96,24 @@ def fly(featured, settings, seed):
     state = np.stack([pos, vel, angle, obs[..., 22], obs[..., 23], obs[..., 24],
                       obs[..., 25] + 1j * obs[..., 26]], axis=-1).astype(np.complex64)
 
-    return {'state': state, 'target': target[:, :, :K], 'v_target': v_target[:, :, :K],
-            'chain': chain, 'lengths': lengths, 'crashed': crashed, 'seed': seed,
+    # what each part added to the score, with the constants of sim1.py's FINAL score. effort and
+    # wobble are what remains: effort of the points earned by flying, wobble of the closeness.
+    near   = stats['tick_scale'] * stats['tick_discount']
+    flying = 0.95 * (1 - near / DT)
+    track, effort = stats['tick_track'], stats['tick_effort']
+    effort = flying * 0.30 * (1 - track / DT) * effort
+    track  = flying * track
+    wobble = near - (stats['tick_fit'] - track - effort)
+    at_stake = near * 0.4 * np.exp(-(np.abs(v_target) / 0.5) ** 2)       # closeness that needs calm
+    split = np.cumsum([near - at_stake, at_stake - wobble, track, effort, wobble], axis=3)
+    kept  = np.where(crashed < T, 0, split[..., -1])               # a crash scores 0 for the whole course
+
+    return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'v_target': v_target[:, :, :K],
+            'chain': chain, 'lengths': lengths, 'crashed': crashed,
             'fitness': [d.fitness for d in featured],
-            'score':  np.cumsum(stats['tick_fit'], axis=2),
-            'track':  np.cumsum(stats['tick_track'], axis=2),
-            'effort': np.cumsum(stats['tick_effort'], axis=2),
-            'scale':  np.cumsum(stats['tick_scale'], axis=2)}
+            'score': np.cumsum(stats['tick_fit'], axis=2),         # running score
+            'split': kept.mean(axis=2).T / (T * DT),               # [drone, part], share of the maximum
+            'distance': dist.mean(axis=(1, 2))}
 
 
 def scoring_vectors(flight, d, c, drone_conf):
@@ -81,8 +122,8 @@ def scoring_vectors(flight, d, c, drone_conf):
     pos, vel = flight['state'][d, c, :, 0], flight['state'][d, c, :, 1]
     delta = flight['target'][d, c] - pos
     dist  = np.abs(delta)
-    ideal = (flight['v_target'][d, c]
-             + 0.8 * np.sqrt(2 * max_a * (dist + 0.05)) * np.clip(dist / 0.5, 0, 1) * delta / (dist + 1e-8))
+    los_u = delta / (dist + 1e-8)
+    ideal = flight['v_target'][d, c] + approach_speed(dist, los_u, drone_conf) * los_u
     prev_ideal = np.concatenate([ideal[:1], ideal[:-1]])
     prev_vel   = np.concatenate([vel[:1], vel[:-1]])
     v_free  = prev_vel - 9.81j * DT
@@ -93,12 +134,89 @@ def scoring_vectors(flight, d, c, drone_conf):
 
 
 def fit_course(flight, d, c):
-    """Camera center and zoom that fit course c, and drone d's whole flight on it, in the window."""
+    """Camera center and zoom that fit course c, and drone d's whole flight on it, between the cards."""
     pts = np.concatenate([[0j], flight['chain'][c], flight['state'][d, c, :, 0]])
     x0, x1, y0, y1 = pts.real.min(), pts.real.max(), pts.imag.min(), pts.imag.max()
     margin = 4.0   # m
-    zoom = min(vis.SCREEN_W / (x1 - x0 + margin), vis.SCREEN_H / (y1 - y0 + margin), ZOOM)
+    zoom = min((vis.SCREEN_W - 2 * (SIDE + MARGIN)) / (x1 - x0 + margin), (vis.SCREEN_H - 120) / (y1 - y0 + margin), ZOOM)
     return complex(x0 + x1, y0 + y1) / 2, float(zoom)
+
+
+def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
+    """Side cards. view holds what the trainer sent and the history. Returns the graph's rect, if drawn."""
+    x, y, w = MARGIN, MARGIN, SIDE - 2 * hud.PAD
+    inner   = x + hud.PAD
+    stats, best = view['stats'], view['best']
+
+    top, below = hud.card(screen, x, y, SIDE, 'Generation', extra=34)
+    hud.write(screen, f"{view['gen']:,}", inner, top + 14, 28)
+    text, color = view['badge']
+    hud.pill(screen, text, x + SIDE - 36, y + 16, color, 10)
+
+    rows = [('Best fitness', f"{best[-1]:.3f}"), ('Course length', f"{view['length']:.1f} m"),
+            ('Average distance', f"{view['distance']:.2f} m")]
+    if stats:
+        rows += [('Archive filled', f"{stats['coverage']:.0%}"), ('Time per generation', f"{stats['gen_time']:.1f} s"),
+                 ('Last update', f"{view['age']:.0f} s ago")]
+    shown = tuple(best if view['whole'] else best[-WINDOW:])
+    graph_rect = pg.Rect(inner, below + 38, w, 110) if len(shown) > 1 else None
+    top, below = hud.card(screen, x, below, SIDE, 'Training', rows, extra=136 if graph_rect else 0)
+    if graph_rect:
+        screen.blit(hud.graph(shown, w, 110), graph_rect)
+        text = 'since opening' if view['whole'] else f'last {len(shown)} generations'
+        hud.write(screen, f'Best fitness, {text}', x + SIDE // 2, top + 121, 12, align=0.5)
+    if vectors:
+        hud.card(screen, x, below, SIDE, 'Vectors', [(name, '', color) for name, color in vectors])
+
+    x = vis.SCREEN_W - MARGIN - SIDE
+    inner = x + hud.PAD
+    state = flight['state'][hl, course, tick]
+    score = flight['score'][hl, course, tick] / ((tick + 1) * DT)
+    top, below = hud.card(screen, x, MARGIN, SIDE, 'Best drone', [
+        ('Speed', f'{abs(state[1]):.1f} m/s'),
+        ('Distance to target', f"{abs(flight['target'][hl, course, tick] - state[0]):.2f} m"),
+        ('Thrust, left / right', f'{state[6].real:.0%} / {state[6].imag:.0%}'),
+        ('Score so far', 'crashed, 0%' if crashed[hl] else f'{score:.0%}')], extra=18)
+    hud.progress(screen, inner, top + 5, w, (tick + 1) / flight['state'].shape[2])
+
+    # one bar per generation, or per stretch of generations once there are more than 24
+    splits = view['splits']
+    bars   = [part.mean(axis=0) for part in np.array_split(splits, min(24, len(splits)))]
+    names, colors = zip(*SPLIT)
+    rows   = [(name, f'{part:.0%}', color) for name, part, color in zip(names, splits[-1], colors)]
+    top, below = hud.card(screen, x, below, SIDE, 'Score split, all courses',
+                          rows[::-1] + [('Missed', f'{1 - splits[-1].sum():.0%}', hud.RAISED)], extra=136)
+    hud.score_bars(screen, inner, top + 4, w, 124, bars, colors)
+
+    # the archive split 3x3: each lit square is one of the drones on screen
+    top, _ = hud.card(screen, x, below, SIDE, 'Place in archive', extra=84)
+    for i, j in np.ndindex(3, 3):
+        color = hud.ORANGE if (i, j) == view['coords'][hl] else (150, 150, 150) if (i, j) in view['coords'] else hud.RAISED
+        screen.blit(hud.box(42, 24, color, 6), (x + SIDE // 2 - 66 + 45 * j, top + 4 + 27 * i))
+    return graph_rect
+
+
+def live_badge(listener, stats, age):
+    if listener is None:
+        return 'SAVED', hud.RAISED
+    # quiet for several generations: the trainer probably stopped
+    stale = stats is None or listener.tunnel_down() or age > max(60.0, 4 * stats['gen_time'])
+    return ('OFFLINE', hud.RED) if stale else ('LIVE', hud.GREEN)
+
+
+def problems(listener, stats):
+    """Messages about the connection, shown at the top of the window."""
+    if listener is None:
+        return []
+    found = []
+    if stats is None:
+        where = 'this computer' if listener.host == 'local' else listener.host
+        found.append(f'Waiting for the trainer on {where} (drones arrive once per generation)')
+    if listener.tunnel_down():
+        found.append(f'SSH connection to {listener.host} is down, retrying (see terminal)')
+    if listener.error:
+        found.append(f"Can't use the trainer's drones: {listener.error}")
+    return found
 
 
 def viewport(pool, drones=None, listener=None):
@@ -107,20 +225,23 @@ def viewport(pool, drones=None, listener=None):
     screen = pg.display.set_mode((vis.SCREEN_W, vis.SCREEN_H))
     pg.display.set_caption("Viewport: training courses")
     clock = pg.time.Clock()
-    font  = pg.font.SysFont(None, 20)
 
     drone_conf    = get_drone_conf(config_path)
     drone_surf = thruster_surf = drawn_zoom = None   # sprites, rebuilt when the zoom changes
     particles     = vis.ParticlePool(max_particles=4000)
 
     own_seed   = int(np.random.randint(0, 2**31))   # courses to use if the trainer doesn't send its seed
-    camera, arrows, ghosts, random_courses = 0, True, True, False
+    camera, speed, arrows, ghosts, random_courses, whole = 0, 0, True, True, False, False
     live_stats, live_at = None, 0.0
-    flight = coords = gen = own_courses = None      # what is playing now
-    ready = job = job_info = None                   # next flight, and the one being computed
+    flight = live = None                            # the newest full flights, and what is playing: the same,
+                                                    # or the same with newer brains from some tick on
+    ready = job = None                              # next flight, and the one being computed
+    update_job, lead = None, 40                     # brain update being computed, and how many ticks ahead it starts
     dirty = drones is not None                      # drones or seed changed since the last job
-    course, tick = 0, 0
-    vectors = fit = vectors_of = None
+    course, clock_tick = 0, 0.0                     # clock_tick has fractions in slow motion
+    best, splits = [], []                           # history: one entry per generation
+    buttons = {}                                    # key: rect, from the last frame drawn
+    vectors = fit = None
 
     while True:
         move_course = 0
@@ -128,12 +249,18 @@ def viewport(pool, drones=None, listener=None):
             if event.type == pg.QUIT or (event.type == pg.KEYDOWN and event.key == pg.K_ESCAPE):
                 pg.quit()
                 return
-            if event.type == pg.KEYDOWN:
-                move_course += {pg.K_RIGHT: 1, pg.K_LEFT: -1}.get(event.key, 0)
-                if event.key == pg.K_f: camera = (camera + 1) % len(CAMERAS)
-                if event.key == pg.K_a: arrows = not arrows
-                if event.key == pg.K_g: ghosts = not ghosts
-                if event.key == pg.K_t:
+            key = event.key if event.type == pg.KEYDOWN else None
+            if event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
+                key = next((k for k, rect in buttons.items() if rect.collidepoint(event.pos)), None)
+            if key is not None:
+                move_course += {pg.K_RIGHT: 1, pg.K_LEFT: -1}.get(key, 0)
+                if key in (pg.K_1, pg.K_2, pg.K_3): camera = key - pg.K_1
+                if key == pg.K_f: camera = (camera + 1) % len(CAMERAS)
+                if key == pg.K_s: speed = (speed + 1) % len(SPEEDS)
+                if key == pg.K_v: arrows = not arrows
+                if key == pg.K_g: ghosts = not ghosts
+                if key == pg.K_h: whole = not whole
+                if key == pg.K_t:
                     random_courses = not random_courses
                     dirty = drones is not None
 
@@ -141,6 +268,7 @@ def viewport(pool, drones=None, listener=None):
         if update is not None:
             featured, new_coords, live_stats = update
             live_at  = time.monotonic()
+            best.append(live_stats['best'])
             # a trainer from before viewport.py sends only the length. gusts start at the second
             # curriculum step (10 * 1.05^2 = 11.025).
             length   = live_stats['length']
@@ -149,50 +277,67 @@ def viewport(pool, drones=None, listener=None):
             drones = (featured, new_coords, settings, live_stats.get('seed'), live_stats['gen'])
             dirty  = True
 
-        # compute the newest drones' flights in the background
+        # newer brains take over the flight on screen, a moment ahead of where it is playing. each spot in
+        # the archive keeps its drone, so this needs the same spots filled. if not, the next course has them.
+        if update_job is not None and update_job[0].done():
+            future, updated, swap = update_job
+            update_job = None
+            if updated is live:
+                if clock_tick <= swap:
+                    live, vectors = future.result(), None
+                else:
+                    lead *= 2       # it came too late: try again further ahead
+        if update_job is None and live is not None and live['brains'][-1][2] != drones[4] and live['coords'] == drones[1]:
+            swap = int(clock_tick + lead * SPEEDS[speed])
+            if swap < live['state'].shape[2]:
+                brains = live['brains'] + [(swap, drones[0], drones[4])]
+                update_job = (pool.submit(fly, brains, live['settings'], live['seed'], coords=live['coords'],
+                                          own=live['own'], random=live['random']), live, swap)
+
+        # compute the newest drones' full flights in the background, for the next course and the score split
         if job is not None and job.done():
-            ready, job = (job.result(), *job_info), None
+            ready, job = job.result(), None
+            if not ready['random']:     # random courses would mix easier and harder ones into the history
+                splits.append(ready['split'][np.argmax(ready['fitness'])])
         if job is None and dirty:
-            featured, new_coords, settings, seed, new_gen = drones
+            featured, coords, settings, seed, gen = drones
             own = random_courses or seed is None
             if random_courses:
                 seed = int(np.random.randint(0, 2**31))
             elif seed is None:
                 seed = own_seed
-            job = pool.submit(fly, featured, settings, seed)
-            job_info, dirty = (new_coords, new_gen, own), False
+            job   = pool.submit(fly, [(0, featured, gen)], settings, seed, coords=coords, own=own, random=random_courses)
+            dirty = False
 
-        # courses switch only when one ends, so a flight is never cut off by new drones
-        if flight is not None:
-            S = len(flight['lengths'])
-            ended = tick >= flight['state'].shape[2]
-            if ended or move_course:
-                course = (course + (move_course or 1)) % S
-                tick = 0
-        if ready is not None and (flight is None or tick == 0):
-            flight, coords, gen, own_courses = ready
-            ready, tick, vectors_of = None, 0, None
-            hl = int(np.argmax(flight['fitness']))     # the best drone, drawn solid
-            course %= len(flight['lengths'])
-            dirty = dirty or random_courses       # new random courses for the next switch
+        # courses, and which drone is drawn solid, switch only when a course ends
+        if live is not None and (move_course or clock_tick >= live['state'].shape[2]):
+            course = (course + (move_course or 1)) % len(live['lengths'])
+            live   = None
+        if live is None and (ready or flight):
+            if ready is not None:
+                flight, ready = ready, None
+                hl    = int(np.argmax(flight['fitness']))     # the best drone
+                dirty = dirty or random_courses               # new random courses for the next switch
+            live, clock_tick, vectors, fit = flight, 0.0, None, None
 
-        screen.fill((20, 20, 20))
-        if flight is None:
-            if listener is None:
-                screen.blit(font.render("Flying the courses...", True, (255, 220, 60)), (10, 58))
-            else:
-                draw_live_status(screen, listener, live_stats, live_at, font)
+        screen.fill(hud.BG)
+        notes = problems(listener, live_stats)
+        if live is None:
+            for k, text in enumerate(notes or ['Flying the courses...']):
+                hud.pill(screen, text, vis.SCREEN_W // 2, vis.SCREEN_H // 2 + 34 * k)
             pg.display.flip()
             clock.tick(60)
             continue
+        tick = int(clock_tick)
 
-        if vectors_of != course:
-            vectors, vectors_of = scoring_vectors(flight, hl, course, drone_conf), course
-            fit = fit_course(flight, hl, course)
+        if vectors is None:
+            vectors = scoring_vectors(live, hl, course, drone_conf)
+        if fit is None:
+            fit = fit_course(live, hl, course)
 
-        state   = flight['state'][:, course, tick]
-        target  = complex(flight['target'][hl, course, tick])
-        crashed = tick >= flight['crashed'][:, course]
+        state   = live['state'][:, course, tick]
+        target  = complex(live['target'][hl, course, tick])
+        crashed = tick >= live['crashed'][:, course]
         vis.CAMERA, vis.METERS_TO_PIXELS = ((complex(state[hl, 0]), ZOOM), (target, ZOOM), fit)[camera]
         if drawn_zoom != vis.METERS_TO_PIXELS:
             drawn_zoom    = vis.METERS_TO_PIXELS
@@ -201,7 +346,7 @@ def viewport(pool, drones=None, listener=None):
             thruster_surf = vis.build_thruster_surf(drone_conf['height'] * 2, sprite_zoom)
 
         # course: red = way to the first point, green = path the target takes after the touch
-        chain = flight['chain'][course]
+        chain = live['chain'][course]
         pg.draw.line(screen, (200, 60, 60), vis.world_to_screen(0j), vis.world_to_screen(chain[0]), 1)
         pg.draw.lines(screen, (60, 100, 60), False,
                       [vis.world_to_screen(p) for p in chain[::max(1, len(chain) // 200)]], 1)
@@ -212,48 +357,47 @@ def viewport(pool, drones=None, listener=None):
         particles.draw(screen)
 
         if ghosts:
-            for i in range(len(coords)):
+            for i in range(len(state)):
                 if i != hl:
                     vis.draw_drone(screen, state[i], drone_surf, thruster_surf, drone_conf,
                                    alpha=25 if crashed[i] else 90)
         vis.draw_drone(screen, state[hl], drone_surf, thruster_surf, drone_conf, alpha=80 if crashed[hl] else 255)
         pg.draw.circle(screen, (100, 230, 100), vis.world_to_screen(target), 4)
 
-        lines = []
         if arrows and not crashed[hl]:
             v, base, scale = {k: complex(a[tick]) for k, a in vectors.items()}, complex(state[hl, 0]), 0.4
             root = base + v['v_free'] * scale
             # thrust impulses are tiny per tick, so they are drawn 5x larger
-            for text, start, vec, color in (("ideal velocity", base, v['ideal'], (230, 90, 220)),
-                                            ("velocity", base, v['vel'], (80, 200, 255)),
-                                            ("ideal thrust", root, 5 * v['ideal_dv'], (255, 170, 40)),
-                                            ("actual thrust", root, 5 * v['actual_dv'], (255, 80, 80))):
+            for (_, color), start, vec in zip(VECTORS, (base, base, root, root),
+                                              (v['ideal'], v['vel'], 5 * v['ideal_dv'], 5 * v['actual_dv'])):
                 vis.draw_vector(screen, start, vec, color, scale=scale)
-                lines.append((text, color))
 
-        gray = (150, 150, 150)
-        where = "own courses" if own_courses else f"training seed {flight['seed']}"
-        part = {k: flight[k][hl, course, tick] for k in ('score', 'track', 'effort', 'scale')}
-        header = [
-            (f"gen {gen}   course {course + 1}/{len(flight['lengths'])}, {flight['lengths'][course]:.1f} m   {where}   "
-             f"t {tick * DT:.1f}s", (220, 220, 230)),
-            (f"left/right: course   T random courses   F camera: {CAMERAS[camera]}   A vectors   G other drones   ESC quit", (130, 130, 130))]
-        for k, (text, color) in enumerate(header):
-            screen.blit(font.render(text, True, color), (10, 10 + 22 * k))
-        if listener is not None:
-            draw_live_status(screen, listener, live_stats, live_at, font)
-        body = [(f"this course: score {part['score']:.2f}   closeness {part['scale']:.2f}   "
-                 f"track {part['track']:.2f}   effort {part['effort']:.2f}", gray),
-                (f"training fitness, all courses: {flight['fitness'][hl]:.3f}", gray)]
-        if crashed[hl]:
-            body.append(("CRASHED: this course scores 0", (255, 110, 90)))
-        for k, (text, color) in enumerate(body + lines):
-            screen.blit(font.render(text, True, color), (10, 142 + 20 * k))
-        draw_sector_viz(screen, coords, set(coords), hl, font)
+        age  = time.monotonic() - live_at
+        newest = ready or flight
+        view = {'gen': [gen for start, _, gen in live['brains'] if start <= tick][-1],
+                'length': newest['settings']['length'], 'distance': newest['distance'][np.argmax(newest['fitness'])],
+                'coords': live['coords'], 'stats': live_stats, 'age': age, 'whole': whole,
+                'badge': live_badge(listener, live_stats, age),
+                'best': best or [max(flight['fitness'])], 'splits': splits or [flight['split'][hl]]}
+        graph_rect = draw_dashboard(screen, view, live, hl, course, tick, crashed, VECTORS if arrows else ())
+
+        courses = 'own courses' if live['own'] else 'training courses'
+        notes.insert(0, f"Course {course + 1} of {len(live['lengths'])}   {live['lengths'][course]:.1f} m   {courses}")
+        for k, text in enumerate(notes):
+            hud.pill(screen, text, vis.SCREEN_W // 2, 34 + 34 * k)
+
+        buttons = hud.button_bar(screen, vis.SCREEN_W // 2, vis.SCREEN_H - 58, [
+            [('<', pg.K_LEFT, None, False), ('>', pg.K_RIGHT, None, False)],
+            [(name, pg.K_1 + k, hud.ORANGE, camera == k) for k, name in enumerate(CAMERAS)],
+            [(f'{SPEEDS[speed]}x', pg.K_s, hud.BLUE, speed != 0)],
+            [('Vectors', pg.K_v, hud.GREEN, arrows), ('Others', pg.K_g, hud.GREEN, ghosts),
+             ('Random', pg.K_t, hud.GREEN, random_courses)]])
+        if graph_rect:
+            buttons[pg.K_h] = graph_rect
 
         pg.display.flip()
         clock.tick(1 / DT)
-        tick += 1
+        clock_tick += SPEEDS[speed]
 
 
 def _worker_init():

@@ -3,7 +3,7 @@ os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
 
 from modules.individual import Individual
 from modules.batch_brain import brain
-from modules.simulation.sim1 import physics_update, get_drone_conf, config_path, gen_target_chain
+from modules.simulation.sim1 import physics_update, get_drone_conf, config_path, gen_target_chain, approach_speed
 import numpy as np
 import pygame as pg
 
@@ -226,7 +226,6 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
     # fitness constants (mirror sim1.py)
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']
     eps   = 1e-8
-    eps_d = 0.05
     floor = 0.5    # hover tolerance for the tracking scale, m/s
     effort_floor = 0.05 * max_a * dt  # 5% of the dv budget; min divisor so near-zero err_v doesn't demand impossible precision
 
@@ -455,10 +454,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         # FITNESS (nested-headroom cascade: distance > tracking > effort; mirror sim1.py) --
         # SHARED ideal velocity (used by both components)
         v_tgt_par    = (v_target * np.conj(los_u)).real
-        safe_v       = 0.8 * np.sqrt(2 * max_a * (dist + eps_d))
-        smooth_scale = np.clip(dist / 0.5, 0.0, 1.0)
-        safe_v_term  = safe_v * smooth_scale
-        ideal_vel    = v_target + safe_v_term * los_u
+        ideal_vel    = v_target + approach_speed(dist, los_u, drone_conf) * los_u
 
         # TRACKING component (vratio): achieved velocity vs ideal_vel
         track_err   = np.abs(state_matrix[:, 1, :] - ideal_vel)

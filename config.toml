@@ -13,7 +13,7 @@ buffer_cap = 5         # multiplier of tuples_per_gen; actual buffer size = buff
 
 [drone]
 mass            = 4.0        # kg
-inertia         = 2.383      # kg*m^2
+inertia         = 0.6        # kg*m^2
 width           = 2.0        # m
 height          = 0.175      # m
 gravity         = -9.81      # m/s^2, y axis
@@ -21,5 +21,5 @@ gravity         = -9.81      # m/s^2, y axis
 thruster_offset         = 1.0        # m from center (width / 2)
 thruster_rotation_speed = 120.0      # deg/s
 thruster_max_angle      = 45         # degrees
-thruster_force          = 47.088     # N (g * M * 1.2)
+thruster_force          = 94.176     # N (g * M * 2.4)
 throttle_rate           = 0.1        # s, time for full 0->max thrust sweep

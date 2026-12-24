@@ -27,6 +27,21 @@ def get_drone_conf(path) -> 'dict':
     }
     return drone
 
+def approach_speed(dist, los_u, drone_conf):
+    # fastest speed toward the target (along los_u) the drone can still stop from:
+    #   dist = speed * t_flip + speed^2 / (2 * brake)
+    g     = abs(drone_conf['G'])
+    max_a = 2 * drone_conf['th_force'] / drone_conf['M']
+    # full-thrust braking against the direction of travel. gravity adds to it going up, takes from it going down
+    g_up  = g * los_u.imag
+    brake = g_up + np.sqrt(g_up ** 2 + max_a ** 2 - g ** 2)
+    # 180 deg flip, starting and ending without spin: one thruster full, then the other.
+    # the last term is the throttle ramp's cost, fitted to the simulated flip (0.32 s for the current body)
+    max_spin = drone_conf['th_force'] * drone_conf['th_offset'] / drone_conf['I']
+    t_flip   = 2 * np.sqrt(np.pi / max_spin) + 0.35 / drone_conf['th_actuation_rate']
+    # 0.95: small margin. falls smoothly to 0 at the target, so it needs no extra taper
+    return 0.95 * (np.sqrt((brake * t_flip) ** 2 + 2 * brake * dist) - brake * t_flip)
+
 # physics state
 # 0. x + i*y
 # 1. vx + i*vx
@@ -327,13 +342,16 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
 
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']
     eps   = 1e-8
-    eps_d = 0.05
     floor = 0.5    # hover tolerance for the tracking scale, m/s
     effort_floor = 0.05 * max_a * dt  # 5% of the dv budget; min divisor so near-zero err_v doesn't demand impossible precision
 
     # nested-headroom score knobs (both in [0,1]; keep <1 for the [0,1] bound + no-veto).
     LAMBDA_BRIDGE = 0.95  # fraction of the (1-prox) distance headroom tracking may fill
     MU_BRIDGE     = 0.30  # fraction of the (1-track) tracking headroom effort may fill
+    HOLD_COEF     = 0.4   # share of closeness that must be earned by sitting still on a still target
+    HOLD_DIST     = 0.3   # m, how near counts as on the target. real meters, not scaled by course length
+    HOLD_SPEED    = 0.5   # m/s, how slow a target counts as still
+    HOLD_SPIN     = 1.0   # rad/s, spin that halves the steadiness
     TAU_EFFORT    = 0.35  # s, time over which effort asks for leftover velocity error to be closed
 
     # scale shape: f(x) = 1/(K·(x+A)) − A   where x = dist/L (normalized).
@@ -504,13 +522,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         # the target's lateral drift, so the vector form scores it for free. used by both
         # the tracking and effort components below.
         v_tgt_par    = (v_target * np.conj(los_u)).real      # target vel along approach dir (N, S)
-        safe_v       = 0.8 * np.sqrt(2 * max_a * (dist + eps_d))   # max safe approach velocity (N, S)
-        # smoothly taper the approach budget to 0 inside the touch radius. linear scale turns
-        # the sqrt profile into dist^1.5 near the target (zero slope at origin) -> no velocity-
-        # command cliff at 0.5 and no overshoot-inducing steep sqrt tangent. collapses to hover.
-        smooth_scale = np.clip(dist / 0.5, 0.0, 1.0)
-        safe_v_term  = safe_v * smooth_scale
-        ideal_vel    = v_target + safe_v_term * los_u
+        ideal_vel    = v_target + approach_speed(dist, los_u, drone_conf) * los_u
 
         # TRACKING component (vratio, error form, hover-safe) ------------------------------
         # how close the achieved velocity actually is to ideal_vel. anchors the reward to the
@@ -565,8 +577,8 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         # FINAL score = nested-headroom priority cascade: distance > tracking > effort.
         # prox is the floor; tracking may spend only the (1-prox) distance headroom;
         # effort may spend only the (1-track) sub-headroom inside that. closeness is
-        # never vetoed (d_score/d_prox = 1 - LAMBDA*bridge >= 1 - LAMBDA > 0). per-tick
-        # score stays in [0,1], = 1 only at the target (prox=1). ------------------------
+        # never vetoed. per-tick score stays in [0,1], = 1 only at the target (prox=1), and
+        # on a still target only when holding steady. ------------------------
         x_norm = dist * inv_L
         prox = np.maximum(0.0, 1.0 / (SCALE_K * (x_norm + SCALE_A)) - SCALE_A)
 
@@ -577,7 +589,15 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         # points at the target whenever you're outside it) remains fully paid. removes the
         # pre-touch hover-near-target exploit without vetoing legitimate proximity.
         prox_eff = prox * discount
-        score    = prox_eff + LAMBDA_BRIDGE * (1.0 - prox_eff) * bridge
+        # HOLD: closeness is nearly flat close in, so wobbling on the target used to cost almost nothing.
+        # while the target is still, HOLD_COEF of closeness is paid only for being right on it AND steady:
+        # on its ideal velocity (track), thrust holding against gravity (effort), not spinning.
+        # being nearer never pays less than being further away, so there's no reason to stay out.
+        still    = np.exp(-(np.abs(v_target) / HOLD_SPEED) ** 2)
+        on_spot  = np.exp(-(dist / HOLD_DIST) ** 2)
+        steady   = 0.5 * (track + effort) / (1.0 + (ang_vel / HOLD_SPIN) ** 2)
+        held     = prox_eff * (1.0 - HOLD_COEF * still * (1.0 - on_spot * steady))
+        score    = held + LAMBDA_BRIDGE * (1.0 - prox_eff) * bridge
         fitness_velo += dt * score                          # (N, S) final fitness
         track_velo   += dt * track                          # ema-smoothed track quality (undiscounted)
         effort_velo  += dt * effort                         # ema-smoothed effort quality (undiscounted)
