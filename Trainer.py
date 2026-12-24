@@ -1,6 +1,7 @@
 from modules.individual import Individual
 from modules.evo_alg.mapElites import algorithm, MAB, save, load, format_gen_log
 from modules.simulation.sim1 import sim, parallel_sim
+from modules.live import Broadcaster
 from multiprocessing.pool import Pool
 import numpy as np
 import argparse
@@ -113,6 +114,9 @@ if __name__=='__main__':
         elif args.reset_difficulty:
             print('No checkpoint to reset, starting fresh', flush=True)
 
+        # lets showcase.py --live watch this run
+        live = Broadcaster(config['network']['layers'])
+
         # generate simulation seed pool
         try:
             run = True
@@ -160,6 +164,10 @@ if __name__=='__main__':
                 print(format_gen_log(alg.gen, elapsed, t_prop, t_sim, t_upd,
                                      propose_stats, sim_stats, update_stats,
                                      settings, train_seed, eval_seed), flush=True)
+
+                live.send(alg.archive.indv, {
+                    'gen': int(alg.gen), 'gen_time': float(elapsed), 'length': float(settings['length']),
+                    'best': float(np.max(alg.archive.fit)), 'coverage': float(update_stats['coverage'])})
 
                 # pool transition branch:
                 if alg.gen % 50 == 0:
