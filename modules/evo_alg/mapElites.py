@@ -176,6 +176,9 @@ class algorithm():
 
     def update(self, individuals: list[Individual]):
         bandit_score = {k: 0.0 for k in self.bench.keys()}
+        seats        = {k: 0   for k in self.bench.keys()}   # active instances per type this gen
+        for inst in self.active:
+            seats[inst.tag] += 1
         self.archive.curi_decay = 0.1 ** (8/self.batch_size) # curiosity decay factor
         instance_indvs    = {i: [] for i, instance in enumerate(self.active) if instance.stateful}
         instance_updates  = {i: 0  for i in instance_indvs}  # archive inserts per stateful instance this gen
@@ -255,9 +258,14 @@ class algorithm():
         #     for k in bandit_score:
         #         bandit_score[k] /= max_contrib
 
-        # update the bandit
+        # average each type's score over its seats, so holding many seats is no advantage
+        for k, n in seats.items():
+            if n > 0:
+                bandit_score[k] /= n
+
+        # update the bandit. types with no seat weren't tried, so their average stays put
         if self.gen > 0:
-            self.bandit.update_stats(bandit_score)
+            self.bandit.update_stats({k: v for k, v in bandit_score.items() if seats[k] > 0})
 
         # decay improvement matrix
         self.archive.impr *= 0.95
