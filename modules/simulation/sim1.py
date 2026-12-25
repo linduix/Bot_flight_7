@@ -235,10 +235,12 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         action_dim = _cfg['network']['layers'][-1]  # network action width
     dt = .016
 
-    # replay buffer preallocation. tuple = (s, a, r, s'). last tick excluded from
+    # replay buffer preallocation. tuple = (s, a, r, s', done). last tick excluded from
     # sampling so s' is always valid. ticks_per_drone draws per (drone, seed) episode.
     # ticks_per_drone < 0 (sentinel) -> record every tick (full-buffer mode).
-    tuple_width = 2 * input_dim + action_dim + 1
+    # done = 1 only when a_t made the drone crash (s' is the crash state). reaching the
+    # time limit is not a crash, so those tuples keep done = 0.
+    tuple_width = 2 * input_dim + action_dim + 2
     T_max = int(np.ceil(settings['limit'] / dt))
     full_buffer = ticks_per_drone < 0
     if full_buffer:
@@ -246,7 +248,8 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         buffer = np.zeros((N, S, T_max - 1, tuple_width), dtype=np.float32)
     elif ticks_per_drone > 0:
         t_idx = np.random.randint(0, T_max - 1, size=(N, S, ticks_per_drone))   # [0, T_max-1)
-        buffer = np.zeros((N, S, ticks_per_drone, tuple_width), dtype=np.float32)
+        # +1 slot: random ticks almost never hit the crash, so it gets a slot of its own.
+        buffer = np.zeros((N, S, ticks_per_drone + 1, tuple_width), dtype=np.float32)
     else:
         t_idx  = None
         buffer = None
@@ -343,6 +346,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     sum_acti     = np.zeros((N, 4, S), dtype=np.float32)
     mean_gimb    = np.zeros(N,         dtype=np.float32)
     total_ticks  = 0
+    last_obs, last_action = None, None   # previous tick's s, a, for the crash tuple
 
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']
     eps   = 1e-8
@@ -601,7 +605,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         scale_velo   += dt * prox                           # proximity scaling (undiscounted)
 
         # REPLAY BUFFER WRITES -------------------------------------------------------------
-        # tuple at sampled tick t = (s_t, a_t, r_t, s_{t+1}).
+        # tuple at sampled tick t = (s_t, a_t, r_t, s_{t+1}, done_t).
         # at this iteration (total_ticks): obs = s_t, action_matrix = a_t, dt*score = r_{t-1}.
         # so:  match t_idx == total_ticks       -> write s, a
         #      match t_idx == total_ticks - 1   -> write r (this iter's score) and s' (this iter's obs)
@@ -616,7 +620,16 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
                 if match_rs.any():
                     n_i, s_i, k_i = np.where(match_rs)
                     buffer[n_i, s_i, k_i, input_dim + action_dim] = dt * score[n_i, s_i]
-                    buffer[n_i, s_i, k_i, input_dim + action_dim + 1:] = obs[n_i, :, s_i]
+                    buffer[n_i, s_i, k_i, input_dim + action_dim + 1:-1] = obs[n_i, :, s_i]
+                # pairs that crashed this tick: write the whole crash tuple to the last slot
+                n_i, s_i = np.where(newly_crashed)
+                if n_i.size:
+                    buffer[n_i, s_i, -1, :input_dim] = last_obs[n_i, :, s_i]
+                    buffer[n_i, s_i, -1, input_dim:input_dim + action_dim] = last_action[n_i, :, s_i]
+                    buffer[n_i, s_i, -1, input_dim + action_dim] = dt * score[n_i, s_i]
+                    buffer[n_i, s_i, -1, input_dim + action_dim + 1:-1] = obs[n_i, :, s_i]
+                    buffer[n_i, s_i, -1, -1] = 1.0
+            last_obs, last_action = obs, action_matrix
         elif full_buffer:
             # full-buffer mode: at iteration total_ticks, obs=s_t, action=a_t.
             # write (s_t, a_t) to slot total_ticks; write (r_{t-1}, s_t) to slot total_ticks-1.
@@ -626,7 +639,8 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
             if 0 < total_ticks <= T_max - 1:
                 prev = total_ticks - 1
                 buffer[:, :, prev, input_dim + action_dim] = dt * score
-                buffer[:, :, prev, input_dim + action_dim + 1:] = obs.transpose(0, 2, 1)
+                buffer[:, :, prev, input_dim + action_dim + 1:-1] = obs.transpose(0, 2, 1)
+                buffer[:, :, prev, -1] = newly_crashed
 
         if log_per_tick:
             tick_fit            [:, :, total_ticks] = dt * score
@@ -663,7 +677,10 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # replay buffer: drop only the tuples whose sampled tick was at or after the
     # (drone, seed)'s crash. pre-crash ticks from a later-crashing pair are kept.
     if buffer is not None and crash_tick is not None and t_idx is not None:
-        valid  = t_idx < crash_tick[:, :, None]   # (N, S, ticks_per_drone)
+        # the tuple at crash_tick - 1 is the crash itself: it lives in the last slot, so a
+        # random draw of that tick is dropped as a duplicate.
+        valid  = np.concatenate([t_idx < crash_tick[:, :, None] - 1,
+                                 buffer[:, :, -1:, -1] > 0], axis=2)   # (N, S, ticks_per_drone + 1)
         buffer = buffer[valid]                    # (n_valid, tuple_width)
     elif buffer is not None and full_buffer:
         # in full-buffer mode every tick has a slot; mask by both crash_tick and
@@ -805,7 +822,7 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     #         s   = buf[r, :in_d]
     #         a   = buf[r, in_d:in_d + act_d]
     #         rew = buf[r, in_d + act_d]
-    #         sn  = buf[r, in_d + act_d + 1:]
+    #         sn  = buf[r, in_d + act_d + 1:-1]
     #         print(f"  row {r}:")
     #         print(f"    s_t        = {s}")
     #         print(f"    a_t        = {a}")
