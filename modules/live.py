@@ -80,13 +80,14 @@ class Broadcaster:
         except Exception as e:
             print(f'Live view off, training continues: {e}', flush=True)
 
-    def send(self, grid, stats):
+    def send(self, view, stats):
+        # view: function returning (drones, coords, stats of its own), such as alg.live_view
         if self.sock is None:
             return
         try:
-            featured, coords, _ = pick_featured(grid)
+            featured, coords, alg_stats = view()
             if featured:
-                self.sock.send(encode(featured, coords, self.layers, stats), flags=1)   # 1 = NOBLOCK
+                self.sock.send(encode(featured, coords, self.layers, {**stats, **alg_stats}), flags=1)   # 1 = NOBLOCK
         except Exception as e:
             if not self.warned:
                 print(f'Live view: broadcast failed, training continues: {e}', flush=True)

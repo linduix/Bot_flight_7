@@ -1,9 +1,9 @@
 from modules.individual import Individual
 from modules.evo_alg import arms
+from modules.live import pick_featured
+from modules import checkpoint
 from typing import cast
-import pickle as pkl
 import numpy as np
-import os
 
 class MAB():
     def __init__(self, arms: list[str]) -> None:
@@ -272,74 +272,106 @@ class algorithm():
         self.gen += 1
         return stats
 
-    def reset(self, initial_pop: list[Individual]):
-        resoulution  = self.archive.res
-        self.archive = Archive(resoulution)
+    def elites(self, top=None) -> list[Individual]:
+        # drones held in the archive, in grid order. top=n gives only the n fittest, worst first.
+        drones = self.archive.indv[np.isfinite(self.archive.fit)]
+        if top is not None:
+            fits   = self.archive.fit[np.isfinite(self.archive.fit)]
+            drones = drones[np.argsort(fits)[-top:]]
+        return list(drones)
 
-        self.bandit      = MAB(list(self.bench.keys()))
-        # keep the CMA arms across curriculum transitions: their mean+covariance
-        # live in genome space (network topology is unchanged between stages), so
-        # the learned distribution is still valid progress. rebuilding them here
-        # would discard it and force a cold re-seed every transition.
+    def rescore(self, drones: list[Individual]):
+        # take new scores for the drones from elites(), same order. each keeps its cell.
+        cells = np.argwhere(np.isfinite(self.archive.fit))
+        for (r, c), d in zip(cells, drones, strict=True):
+            self.archive.indv[r, c] = d
+            self.archive.fit[r, c]  = d.fitness
 
-        for i in initial_pop:
+    def reset(self, drones: list[Individual]):
+        # rebuild the grid from these drones, since behaviour (and so the right cell) shifts with the seed.
+        # the bandit and the CMA arms carry over: the CMA mean+covariance live in genome space
+        # (network topology is unchanged), so the learned distribution is still valid progress.
+        # rebuilding them here would discard it and force a cold re-seed every time.
+        self.archive = Archive(self.archive.res)
+        for i in drones:
             i.parent_idx = None
             self.archive.insert(i)
 
-def save(path, alg, settings, seed):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = path + '.tmp'
-    with open(tmp, 'wb') as f:
-        pkl.dump({'archive': alg.archive, 'gen': alg.gen, 'settings': settings, 'seed': seed}, f)
-    os.replace(tmp, path)
+    def new_stage(self):
+        # the task got harder: what the bandit learned about each arm is out of date
+        self.bandit = MAB(list(self.bench.keys()))
 
-def load(path) -> tuple:
-    with open(path, 'rb') as f:
-        data = pkl.load(f)
-    # new checkpoints store only the archive + gen; old ones store the whole alg
-    archive = data['archive'] if 'archive' in data else data['alg'].archive
-    gen     = data['gen']     if 'gen'     in data else data['alg'].gen
-    seed    = data['seed']
-    # backfill: pre-eval-seed checkpoints stored a single int
-    if isinstance(seed, (int, np.integer)):
-        seed = (int(seed), int(np.random.randint(0, 100)))
-    return archive, gen, data['settings'], seed
+    def state(self) -> dict:
+        # what a checkpoint keeps
+        return {'archive': self.archive, 'gen': self.gen}
+
+    def load_state(self, data: dict):
+        # new checkpoints store only the archive + gen; old ones store the whole alg
+        res = self.archive.res
+        self.archive     = data['archive'] if 'archive' in data else data['alg'].archive
+        self.archive.res = res
+        self.gen         = data['gen']     if 'gen'     in data else data['alg'].gen
+
+    def live_view(self) -> tuple:
+        # drones for the live viewer, their (row, col) on its 3x3 screen, and the alg's own stats
+        featured, coords, _ = pick_featured(self.archive.indv)
+        coverage = np.isfinite(self.archive.fit).mean()
+        return featured, coords, {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage)}
+
+    def log(self, propose_stats, update_stats) -> tuple[str, str]:
+        # the alg's own lines of the generation log: (propose, update)
+        best = update_stats['archive_best'] if update_stats['archive_best'] is not None else 0.0
+        cov  = update_stats['coverage']
+        disc = update_stats['discoveries']
+        upd  = update_stats['updates']
+
+        ps = propose_stats
+        active_str = f"active {ps['active']}  " + '  '.join(f"{k} {v}" for k, v in ps.items() if k != 'active')
+        score_str  = ' | '.join(f"{k} {v:>6.2f}" for k, v in update_stats['bandit_score'].items())
+
+        return (f"  propose:    {active_str}",
+                f"  update:     coverage {cov:>4.2f} | discoveries {disc:>4d} | updates {upd:>4d} | best {best:>6.3f}\n"
+                f"              improvement: {score_str}")
+
+    def show(self):
+        import matplotlib.pyplot as plt
+        occ_mask = self.archive.fit > -np.inf
+        extent   = [self.archive.xrange[0], self.archive.xrange[1],
+                    self.archive.yrange[0], self.archive.yrange[1]]
+
+        fail_success = np.log10((self.archive.failed + 1) / (self.archive.successes + 1))
+
+        panels = [
+            ('fitness',       self.archive.fit,  'viridis'),
+            ('log curiosity', self.archive.curi, 'magma'),
+            ('improvement',   self.archive.impr, 'plasma'),
+            ('fail/success',  fail_success,     'inferno'),
+        ]
+
+        fig, axes = plt.subplots(2, 2, figsize=(9, 9))
+        axes = axes.flatten()
+        for ax, (label, data, cmap) in zip(axes, panels):
+            display = np.where(occ_mask, data, np.nan)
+            im = ax.imshow(display.T, origin='lower', aspect='auto', cmap=cmap, extent=extent) # type: ignore
+            ax.set_box_aspect(1)
+            plt.colorbar(im, ax=ax, label=label)
+            ax.set_xlabel('mean gimbal angle (rad)')
+            ax.set_ylabel('activation variance')
+            ax.set_title(f'{label} — gen {self.gen}')
+
+        plt.subplots_adjust(left=0.08, right=0.96, top=0.93, bottom=0.08, hspace=0.45, wspace=0.3)
+        plt.savefig('archive_heatmap.png', dpi=150)
+        plt.show()
 
 def load_alg(path) -> tuple:
     # reconstruct a fresh algorithm with the saved archive + gen restored, at the
     # archive's own resolution. for viz/diagnostic scripts that just want the
     # checkpoint's state without forcing a resolution.
-    archive, gen, settings, seed = load(path)
+    data, settings, seed = checkpoint.load(path)
+    archive = data['archive'] if 'archive' in data else data['alg'].archive
     alg = algorithm(archive.res)
-    alg.archive = archive
-    alg.gen = gen
+    alg.load_state(data)
     return alg, settings, seed
-
-def format_gen_log(gen, elapsed, t_prop, t_sim, t_upd,
-                   propose_stats, sim_stats, update_stats,
-                   settings, train_seed, eval_seed):
-    best = update_stats['archive_best'] if update_stats['archive_best'] is not None else 0.0
-    cov  = update_stats['coverage']
-    disc = update_stats['discoveries']
-    upd  = update_stats['updates']
-
-    ps = propose_stats
-    active_str = f"active {ps['active']}  " + '  '.join(f"{k} {v}" for k, v in ps.items() if k != 'active')
-    score_str  = ' | '.join(f"{k} {v:>6.2f}" for k, v in update_stats['bandit_score'].items())
-
-    lines = [
-        f"\n=== gen {gen} [{elapsed:.2f}s] ===",
-        f"  timing:     prop {t_prop:>5.2f}s | sim {t_sim:>5.2f}s | upd {t_upd:>5.2f}s",
-        f"  propose:    {active_str}",
-        f"  sim:        fit_mean {sim_stats['fit_mean']:>6.3f} | fit_max {sim_stats['fit_max']:>6.3f}",
-        f"  update:     coverage {cov:>4.2f} | discoveries {disc:>4d} | updates {upd:>4d} | best {best:>6.3f}",
-        f"              improvement: {score_str}",
-        f"  curriculum: length {settings['length']:>5.2f} | limit {settings['limit']:>5.2f} | progress {settings['curriculum_progress']} | perturbations {settings['perturbations']} | train_seed {train_seed} | eval_seed {eval_seed}",
-    ]
-    return '\n'.join(lines)
-
 
 import signal as _signal
 def _worker_init():

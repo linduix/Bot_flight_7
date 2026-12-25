@@ -3,8 +3,8 @@ import os
 # numpy reads this once, on first import, so it has to stay above every other import.
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
-from modules.individual import Individual
-from modules.evo_alg.mapElites import algorithm, MAB, save, load, format_gen_log
+from modules.evo_alg.mapElites import algorithm
+from modules.checkpoint import save, load
 from modules.simulation.sim1 import sim, parallel_sim
 from modules.live import Broadcaster
 from multiprocessing.pool import Pool
@@ -20,35 +20,18 @@ def _worker_init():
     # ignore SIGINT in workers — only main process handles Ctrl+C
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-def show_archive(alg):
-    import matplotlib.pyplot as plt
-    occ_mask = alg.archive.fit > -np.inf
-    extent   = [alg.archive.xrange[0], alg.archive.xrange[1],
-                alg.archive.yrange[0], alg.archive.yrange[1]]
-
-    fail_success = np.log10((alg.archive.failed + 1) / (alg.archive.successes + 1))
-
-    panels = [
-        ('fitness',       alg.archive.fit,  'viridis'),
-        ('log curiosity', alg.archive.curi, 'magma'),
-        ('improvement',   alg.archive.impr, 'plasma'),
-        ('fail/success',  fail_success,     'inferno'),
+def format_gen_log(gen, elapsed, t_prop, t_sim, t_upd,
+                   propose_log, sim_stats, update_log,
+                   settings, train_seed, eval_seed):
+    lines = [
+        f"\n=== gen {gen} [{elapsed:.2f}s] ===",
+        f"  timing:     prop {t_prop:>5.2f}s | sim {t_sim:>5.2f}s | upd {t_upd:>5.2f}s",
+        propose_log,
+        f"  sim:        fit_mean {sim_stats['fit_mean']:>6.3f} | fit_max {sim_stats['fit_max']:>6.3f}",
+        update_log,
+        f"  curriculum: length {settings['length']:>5.2f} | limit {settings['limit']:>5.2f} | progress {settings['curriculum_progress']} | perturbations {settings['perturbations']} | train_seed {train_seed} | eval_seed {eval_seed}",
     ]
-
-    fig, axes = plt.subplots(2, 2, figsize=(9, 9))
-    axes = axes.flatten()
-    for ax, (label, data, cmap) in zip(axes, panels):
-        display = np.where(occ_mask, data, np.nan)
-        im = ax.imshow(display.T, origin='lower', aspect='auto', cmap=cmap, extent=extent) # type: ignore
-        ax.set_box_aspect(1)
-        plt.colorbar(im, ax=ax, label=label)
-        ax.set_xlabel('mean gimbal angle (rad)')
-        ax.set_ylabel('activation variance')
-        ax.set_title(f'{label} — gen {alg.gen}')
-
-    plt.subplots_adjust(left=0.08, right=0.96, top=0.93, bottom=0.08, hspace=0.45, wspace=0.3)
-    plt.savefig('archive_heatmap.png', dpi=150)
-    plt.show()
+    return '\n'.join(lines)
 
 save_path = os.path.join('data', 'MAP_Checkpoint.pkl')
 
@@ -67,15 +50,13 @@ if __name__=='__main__':
 
     # load save
     has_save = os.path.isfile(save_path)
+    # to swap the algorithm, change this line and its import. it needs the same methods: propose, update,
+    # elites, rescore, reset, new_stage, state, load_state, live_view, log, show, and a gen counter.
+    alg = algorithm(resolution=RESOLUTION)
     if has_save:
-        archive, gen, settings, seed = load(save_path)
-        alg = algorithm(resolution=RESOLUTION)
-        alg.archive = archive
-        alg.archive.res = RESOLUTION
-        alg.gen = gen
-
+        data, settings, seed = load(save_path)
+        alg.load_state(data)
     else:
-        alg = algorithm(resolution=RESOLUTION)
         settings  = dict(START_SETTINGS)
         seed = (int(np.random.randint(0, 100)), int(np.random.randint(0, 100)))
 
@@ -104,14 +85,11 @@ if __name__=='__main__':
             print(f'Checkpoint backed up to {backup}', flush=True)
 
             settings.update(START_SETTINGS)
-            # saved scores come from the old difficulty: re-score every elite in its own cell
-            cells  = np.argwhere(np.isfinite(alg.archive.fit))
-            elites = [alg.archive.get(r, c) for r, c in cells]
+            # saved scores come from the old difficulty: re-score every elite
+            elites = alg.elites()
             if elites:
                 elites, _ = simulator(elites, settings, Mpool, seed=train_seed)
-                for (r, c), e in zip(cells, elites):
-                    alg.archive.indv[r, c] = e
-                    alg.archive.fit[r, c]  = e.fitness
+                alg.rescore(elites)
             # save now so the reset sticks and later starts continue from it without the flag
             save(save_path, alg, settings, (train_seed, eval_seed))
             print(f"Difficulty reset: length={settings['length']:.2f}, {len(elites)} drones re-scored (gen {alg.gen})", flush=True)
@@ -131,21 +109,15 @@ if __name__=='__main__':
                 # rotate training seed every 10 gens (eval_seed stays fixed until curriculum advance)
                 if alg.gen > 0 and alg.gen % 10 == 0:
                     train_seed = int(np.random.randint(0, 100))
-                    # re-score archive elites on the new seed so no score outlives the seed it came from.
-                    # every 50 gens also rebuild the grid, since behaviour (and so the right cell) shifts with
-                    # the seed. in between, elites keep their cells. bandit state survives both.
-                    cells  = np.argwhere(np.isfinite(alg.archive.fit))
-                    elites = [alg.archive.get(r, c) for r, c in cells]
+                    # re-score elites on the new seed so no score outlives the seed it came from.
+                    # every 50 gens the alg also rebuilds itself from them.
+                    elites = alg.elites()
                     if elites:
                         elites, _ = simulator(elites, settings, Mpool, seed=train_seed)
                         if alg.gen % 50 == 0:
-                            bandit = alg.bandit
                             alg.reset(elites)
-                            alg.bandit = bandit
                         else:
-                            for (r, c), e in zip(cells, elites):
-                                alg.archive.indv[r, c] = e
-                                alg.archive.fit[r, c]  = e.fitness
+                            alg.rescore(elites)
 
                 # propose networks          -> returns drone individuals + stats
                 tp0 = time.perf_counter()
@@ -165,27 +137,23 @@ if __name__=='__main__':
 
                 elapsed = time.perf_counter() - t0
 
+                propose_log, update_log = alg.log(propose_stats, update_stats)
                 print(format_gen_log(alg.gen, elapsed, t_prop, t_sim, t_upd,
-                                     propose_stats, sim_stats, update_stats,
+                                     propose_log, sim_stats, update_log,
                                      settings, train_seed, eval_seed), flush=True)
 
-                live.send(alg.archive.indv, {
+                live.send(alg.live_view, {
                     'gen': int(alg.gen), 'gen_time': float(elapsed), 'length': float(settings['length']),
-                    'best': float(np.max(alg.archive.fit)), 'coverage': float(update_stats['coverage']),
                     'limit': float(settings['limit']), 'perturbations': bool(settings['perturbations']),
                     'seed': int(train_seed)})
 
                 # pool transition branch:
                 if alg.gen % 50 == 0:
-                    # measure progress on the held-out eval seed using current top-10 archive elites.
+                    # measure progress on the held-out eval seed using the alg's current top-10 elites.
                     # decouples gating from train-seed rotation noise. eval results are discarded —
-                    # archive is not mutated by this pass (workers operate on pickled copies).
-                    fit_flat = alg.archive.fit.ravel()
-                    indv_flat = alg.archive.indv.ravel()
-                    finite_mask = np.isfinite(fit_flat)
-                    if finite_mask.sum() >= 1:
-                        top_idx = np.argsort(fit_flat[finite_mask])[-10:]
-                        top_elites = [indv_flat[finite_mask.nonzero()[0][i]] for i in top_idx]
+                    # the alg is not changed by this pass (workers operate on pickled copies).
+                    top_elites = alg.elites(top=10)
+                    if top_elites:
                         _, eval_stats = simulator(top_elites, settings, Mpool, seed=eval_seed)
                         progress = eval_stats['fit_mean']
                     else:
@@ -208,7 +176,7 @@ if __name__=='__main__':
                         # eval gets a fresh measuring stick for the new length. the 50-gen rebuild at the top
                         # of the next loop rotates train_seed and re-scores the elites on the new settings.
                         eval_seed  = int(np.random.randint(0, 100))
-                        alg.bandit = MAB(list(alg.bench.keys()))
+                        alg.new_stage()
 
                         # reset progress baseline so the next gate measures against the new stage
                         progress_old = None
@@ -226,4 +194,4 @@ if __name__=='__main__':
             print('Terminating Training')
             save(save_path, alg, settings, (train_seed, eval_seed))
             print('Saved at', save_path)
-            show_archive(alg)
+            alg.show()
