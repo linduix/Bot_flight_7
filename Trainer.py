@@ -132,7 +132,7 @@ if __name__=='__main__':
 
                 # send results to algorithm -> returns stats
                 tu0 = time.perf_counter()
-                update_stats = alg.update(scores)
+                update_stats = alg.update(scores, sim_stats)
                 t_upd = time.perf_counter() - tu0
 
                 elapsed = time.perf_counter() - t0

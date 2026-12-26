@@ -113,7 +113,8 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
     state_matrix[:, 6, :] = hover + 1j * hover   # pre-spool throttle to hover (matches sim1)
     action_matrix = np.zeros((N, 4, S), dtype=float)
     prev_los      = None
-    prev_target   = None
+    prev_target   = None   # the target 1 and 2 ticks ago
+    prev_target2  = None
     prev_vel      = None
 
     # distance after which we respawn a drone (offscreen)
@@ -163,7 +164,8 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
                 if prev_los is not None:
                     prev_los    = carry(prev_los, np.nan)
                     prev_vel    = carry(prev_vel, np.nan)
-                    prev_target = np.full((N, S), prev_target.flat[0])
+                    prev_target  = np.full((N, S), prev_target.flat[0])
+                    prev_target2 = np.full((N, S), prev_target2.flat[0])
                 sector_coords = new_coords
                 present   = set(new_coords)
                 highlight = new_coords.index(hl_sector) if hl_sector in new_coords else 0
@@ -214,11 +216,11 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
         vel = state_matrix[:, 1, :] * np.exp(-1j * angle)
         vel_mag = np.abs(vel); vel_u = vel / (vel_mag + eps)
 
-        # relative velocity (local), target vel from frame-to-frame mouse motion
+        # relative velocity (local), target vel from mouse motion over 3 ticks (mirrors sim1.py)
         if prev_target is None:
-            prev_target = target
-        v_target = (target - prev_target) / dt
-        prev_target = target
+            prev_target = prev_target2 = target
+        v_target = (target - prev_target2) / (2 * dt)
+        prev_target, prev_target2 = target, prev_target
         v_target_local = v_target * np.exp(-1j * angle)
         rel_vel = vel - v_target_local
         relvel_mag = np.abs(rel_vel); relvel_u = rel_vel / (relvel_mag + eps)

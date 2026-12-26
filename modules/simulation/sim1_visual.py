@@ -382,8 +382,9 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         vel_u   = vel / (vel_mag + eps)
 
         # --- relative velocity (drone - target, local) ---
-        prev_idx       = np.maximum(idx - 1, 0)
-        v_target       = (target - tick_pos[arangeS, prev_idx]) / dt
+        # target velocity over 3 ticks (mirror sim1.py)
+        prev_idx       = np.maximum(idx - 2, 0)
+        v_target       = (target - tick_pos[arangeS, prev_idx]) / (2 * dt)
         v_target_local = v_target * np.exp(-1j * angle)
         rel_vel = vel - v_target_local
         relvel_mag = np.abs(rel_vel)

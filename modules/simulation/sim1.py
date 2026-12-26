@@ -486,8 +486,9 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         vel_u   = vel / (vel_mag + eps)
 
         # --- relative velocity (drone - target, local) ---
-        prev_ticks  = np.maximum(ticks - 1, 0)
-        v_target    = (target - tick_seen[arangeS, prev_ticks]) / dt
+        # target velocity over 3 ticks (now minus 2 ticks ago), which halves one-tick glitches
+        prev_ticks  = np.maximum(ticks - 2, 0)
+        v_target    = (target - tick_seen[arangeS, prev_ticks]) / (2 * dt)
         v_target_local = v_target * to_body
         rel_vel = vel - v_target_local
         relvel_mag = np.abs(rel_vel)
@@ -549,7 +550,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         delta_world = target - state_matrix[:, 0, :]
         dist        = np.abs(delta_world)
         los_u       = delta_world / (dist + eps)
-        v_target    = (target - tick_pos[arangeS, prev_ticks]) / dt
+        v_target    = (target - tick_pos[arangeS, prev_ticks]) / (2 * dt)
 
         # PROGRESS SIMULATION --------------------------------------------------------------
         # check if touched waypoint
@@ -856,7 +857,7 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
         S_val = stat['S']
 
     # compile replay buffers across chunks. axis 0 = episodes ((drone, seed) pairs).
-    # stats['buffer'] = np.concatenate(buffer_chunks, axis=0) if buffer_chunks else None
+    stats['buffer'] = np.concatenate(buffer_chunks, axis=0) if buffer_chunks else None
     # if stats['buffer'] is not None:
     #     buf = stats['buffer']
     #     with open(config_path, 'rb') as f:

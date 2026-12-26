@@ -39,7 +39,8 @@ WINDOW  = 200                                # generations in the sliding graph
 SIDE, MARGIN = 232, 16                       # width of the side cards, gap to the window's edge
 VECTORS = (('Ideal velocity', (230, 90, 220)), ('Velocity', (80, 200, 255)),
            ('Ideal thrust', (255, 170, 40)), ('Actual thrust', (255, 80, 80)))
-SPLIT   = (('Closeness', hud.BLUE), ('Track', hud.ORANGE), ('Effort', hud.GREEN))
+SHARES  = (('Score', hud.ORANGE), ('Lost to jerky thrust', (240, 220, 90)), ('Lost to effort', hud.RED), ('Lost to track', (150, 110, 230)),
+           ('Lost to distance', hud.BLUE))
 
 
 class Relay:
@@ -77,7 +78,7 @@ def fly(brains, settings, seed, **info):
     step    = np.cumsum(touched, axis=2) - touched
     course  = np.arange(S)[None, :, None]
     target  = chain[course, step]
-    v_target = (target - chain[course, np.maximum(step - 1, 0)]) / DT
+    v_target = (target - chain[course, np.maximum(step - 2, 0)]) / (2 * DT)     # over 3 ticks, as in sim1.py
 
     # the replay buffer holds the network inputs of every tick before a crash, in order.
     # they contain the rest of the drone's state.
@@ -96,20 +97,20 @@ def fly(brains, settings, seed, **info):
     state = np.stack([pos, vel, angle, obs[..., 22], obs[..., 23], obs[..., 24],
                       obs[..., 25] + 1j * obs[..., 26]], axis=-1).astype(np.complex64)
 
-    # what each part added to the score, with the constants of sim1.py's FINAL score
-    near   = 0.80 * stats['tick_scale'] * stats['tick_discount']
-    flying = 0.95 * (1 - near / DT)
-    track  = flying * 0.70 * stats['tick_track']
-    effort = flying * 0.30 * stats['tick_effort']
-    split = np.cumsum([near, track, effort], axis=3)
-    kept  = np.where(crashed < T, 0, split[..., -1])               # a crash scores 0 for the whole course
+    # where each tick's perfect score of 1 went. sim1.py multiplies four parts into the score (same
+    # constants as its FINAL score), so each loss is what that part took off the ones before it.
+    close  = 0.10 + 0.90 * stats['tick_scale'] / DT * stats['tick_discount']
+    track  = 0.30 + 0.70 * stats['tick_track'] / DT
+    effort = 0.60 + 0.40 * stats['tick_effort'] / DT
+    smooth = stats['tick_smooth']
+    shares = np.stack([close * track * effort * smooth, close * track * effort * (1 - smooth), close * track * (1 - effort), close * (1 - track), 1 - close])
 
     return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'seen': seen[course, step][:, :, :K],
             'v_target': v_target[:, :, :K],
             'chain': chain, 'lengths': lengths, 'crashed': crashed,
             'fitness': [d.fitness for d in featured],
             'score': np.cumsum(stats['tick_fit'], axis=2),         # running score
-            'split': kept.mean(axis=2).T / (T * DT),               # [drone, part], share of the maximum
+            'shares': shares,                                      # [share, drone, course, tick], adds up to 1
             'distance': dist.mean(axis=(1, 2))}
 
 
@@ -176,14 +177,13 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
         ('Score so far', 'crashed, 0%' if crashed[hl] else f'{score:.0%}')], extra=18)
     hud.progress(screen, inner, top + 5, w, (tick + 1) / flight['state'].shape[2])
 
-    # one bar per generation, or per stretch of generations once there are more than 24
-    splits = view['splits']
-    bars   = [part.mean(axis=0) for part in np.array_split(splits, min(24, len(splits)))]
-    names, colors = zip(*SPLIT)
-    rows   = [(name, f'{part:.0%}', color) for name, part, color in zip(names, splits[-1], colors)]
-    top, below = hud.card(screen, x, below, SIDE, 'Score split, all courses',
-                          rows[::-1] + [('Missed', f'{1 - splits[-1].sum():.0%}', hud.RAISED)], extra=136)
-    hud.score_bars(screen, inner, top + 4, w, 124, bars, colors)
+    # the best drone's score on this course as it flies, and what cost it the rest. it stops at a crash.
+    T      = flight['state'].shape[2]
+    shares = flight['shares'][:, hl, course, :min(tick + 1, flight['crashed'][hl, course])]
+    rows   = [(name, f'{part:.0%}', color) for (name, color), part in zip(SHARES, shares.mean(axis=1))]
+    rows  += [('Fitness so far', '0, crashed' if crashed[hl] else f"{flight['score'][hl, course, tick]:.2f}")]
+    top, below = hud.card(screen, x, below, SIDE, 'Score, this flight', rows, extra=136)
+    hud.stacked_graph(screen, inner, top + 4, w, 124, shares, T, [color for _, color in SHARES])
 
     # the archive split 3x3: each lit square is one of the drones on screen
     top, _ = hud.card(screen, x, below, SIDE, 'Place in archive', extra=84)
@@ -236,7 +236,7 @@ def viewport(pool, drones=None, listener=None):
     update_job, lead = None, 40                     # brain update being computed, and how many ticks ahead it starts
     dirty = drones is not None                      # drones or seed changed since the last job
     course, clock_tick = 0, 0.0                     # clock_tick has fractions in slow motion
-    best, splits = [], []                           # history: one entry per generation
+    best = []                                       # history: one entry per generation
     buttons = {}                                    # key: rect, from the last frame drawn
     vectors = fit = None
 
@@ -291,11 +291,9 @@ def viewport(pool, drones=None, listener=None):
                 update_job = (pool.submit(fly, brains, live['settings'], live['seed'], coords=live['coords'],
                                           own=live['own'], random=live['random']), live, swap)
 
-        # compute the newest drones' full flights in the background, for the next course and the score split
+        # compute the newest drones' full flights in the background, for the next course
         if job is not None and job.done():
             ready, job = job.result(), None
-            if not ready['random']:     # random courses would mix easier and harder ones into the history
-                splits.append(ready['split'][np.argmax(ready['fitness'])])
         if job is None and dirty:
             featured, coords, settings, seed, gen = drones
             own = random_courses or seed is None
@@ -375,7 +373,7 @@ def viewport(pool, drones=None, listener=None):
                 'length': newest['settings']['length'], 'distance': newest['distance'][np.argmax(newest['fitness'])],
                 'coords': live['coords'], 'stats': live_stats, 'age': age, 'whole': whole,
                 'badge': live_badge(listener, live_stats, age),
-                'best': best or [max(flight['fitness'])], 'splits': splits or [flight['split'][hl]]}
+                'best': best or [max(flight['fitness'])]}
         graph_rect = draw_dashboard(screen, view, live, hl, course, tick, crashed, VECTORS if arrows else ())
 
         courses = 'own courses' if live['own'] else 'training courses'

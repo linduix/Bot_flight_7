@@ -4,6 +4,7 @@ from modules.live import pick_featured
 from modules import checkpoint
 from typing import cast
 import numpy as np
+import tomllib
 
 class MAB():
     def __init__(self, arms: list[str]) -> None:
@@ -116,10 +117,46 @@ class Archive():
         indv = [x for x in self.indv.flat if x is not None]
         return cast(list[Individual], indv)
 
+class ReplayBuffer():
+    """Rolling store of the newest `cap` flight records, one per row: (s, a, r, s', done)."""
+    def __init__(self, cap: int, width: int) -> None:
+        self.data = np.empty((cap, width), dtype=np.float32) # takes up no real memory until rows are written
+        self.cap  = cap
+        self.pos  = 0   # next row to write
+        self.size = 0   # rows filled so far
+        self.rng  = np.random.default_rng() # own generator, so sampling never shifts np.random
+
+    def add(self, rows: np.ndarray | None):
+        if rows is None or len(rows) == 0:
+            return
+        rows  = rows[-self.cap:]                    # more rows than fit: keep the newest
+        n     = len(rows)
+        first = min(n, self.cap - self.pos)         # rows that fit before the bottom
+
+        self.data[self.pos:self.pos + first] = rows[:first]
+        self.data[:n - first]                = rows[first:]  # the rest wraps to the top
+
+        self.pos  = (self.pos + n) % self.cap
+        self.size = min(self.size + n, self.cap)
+
+    def sample(self, n: int) -> np.ndarray:
+        # n random filled rows (copies, repeats possible)
+        if self.size == 0:
+            raise ValueError('replay buffer is empty')
+        return self.data[self.rng.integers(0, self.size, size=n)]
+
 class algorithm():
     def __init__(self, resolution) -> None:
         self.gen = 0
         self.archive = Archive(resolution)
+
+        # flight records from the sim. survives reset(), not saved in checkpoints.
+        with open('config.toml', 'rb') as f:
+            config = tomllib.load(f)
+        layers = config['network']['layers']
+        critic = config['critic']
+        self.buffer = ReplayBuffer(cap   = int(critic['buffer_cap'] * critic['tuples_per_gen']),
+                                   width = 2 * layers[0] + layers[-1] + 2)
 
         # Bench rotation bandit design
         self.emitter_batch_size = 50
@@ -174,7 +211,9 @@ class algorithm():
         return proposition, {'active': len(self.active), **counts}
 
 
-    def update(self, individuals: list[Individual]):
+    def update(self, individuals: list[Individual], sim_stats: dict):
+        self.buffer.add(sim_stats.get('buffer'))
+
         bandit_score = {k: 0.0 for k in self.bench.keys()}
         seats        = {k: 0   for k in self.bench.keys()}   # active instances per type this gen
         for inst in self.active:

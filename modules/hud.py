@@ -1,4 +1,4 @@
-"""Dashboard pieces for viewport.py: rounded cards, text, graph, score bars and buttons.
+"""Dashboard pieces for viewport.py: rounded cards, text, graphs and buttons.
 
 Shapes are drawn at 4x size and shrunk, which smooths their edges. Every shape and text is
 cached, so a frame only copies finished images onto the screen.
@@ -9,7 +9,7 @@ import pygame as pg
 
 BG     = (20, 20, 20)
 CARD   = (36, 36, 36)      # 16 lighter than BG
-RAISED = (58, 58, 58)      # buttons and empty bars
+RAISED = (58, 58, 58)      # buttons and empty graphs
 WHITE  = (255, 255, 255)
 ORANGE, BLUE, GREEN, RED = (255, 170, 45), (20, 160, 240), (50, 205, 85), (255, 85, 80)
 
@@ -115,18 +115,19 @@ def graph(values, w, h):
     return shrink(fill)
 
 
-def score_bars(screen, x, y, w, h, bars, colors):
-    """A row of stacked bars. Each bar lists its parts (0 to 1, bottom first), the full height is 1."""
-    step = w / len(bars)
-    for k, parts in enumerate(bars):
-        left  = round(x + k * step)
-        width = round(x + (k + 1) * step) - left - (2 if len(bars) > 1 else 0)
-        pg.draw.rect(screen, RAISED, (left, y, width, h))
-        bottom = y + h
-        for part, color in zip(parts, colors):
-            top = bottom - round(part * h)
-            pg.draw.rect(screen, color, (left, top, width, bottom - top))
-            bottom = top
+def stacked_graph(screen, x, y, w, h, shares, total, colors):
+    """Stacked areas growing from left to right. shares: [area, tick], bottom first, adding up to 1.
+    total: ticks across the full width. Redrawn every frame, so it isn't cached."""
+    surf = canvas(w, h)
+    surf.fill(RAISED)
+    ticks = range(0, shares.shape[1], total // w + 1)        # at most one point per pixel
+    if len(ticks) > 1:
+        xs = [t * w * SS / total for t in ticks]
+        # top area first, each lower one is drawn over it
+        for level, color in reversed(list(zip(shares.cumsum(axis=0)[:, ticks].tolist(), colors))):
+            line = [(px, (1 - v) * h * SS) for px, v in zip(xs, level)]
+            pg.draw.polygon(surf, color, line + [(xs[-1], h * SS), (0, h * SS)])
+    screen.blit(shrink(surf), (x, y))
 
 
 def button_bar(screen, cx, y, groups):
