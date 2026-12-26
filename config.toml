@@ -6,6 +6,9 @@ output_activation = "tanh"
 [trainer]
 population = 1500
 trials = 32
+still_trials = 8          # how many of the trials have a target that never moves
+noisy_trials = 8          # how many of the moving trials show the drone a jittery target
+target_noise = 0.03       # m, size of that jitter (standard deviation per axis, new every tick)
 
 [critic]
 tuples_per_gen = 100000

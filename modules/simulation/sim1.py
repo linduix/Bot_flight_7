@@ -131,6 +131,36 @@ def trial_lengths(length, S) -> np.ndarray:
     # shadowing on short courses keeps being scored as the curriculum grows.
     return np.linspace(min(MIN_LENGTH, length), length, S)
 
+def training_courses(length, n_still, n_noisy, noise, limit, dt, rng, S) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    # the full set of courses a drone is scored on: moving chains, with n_still of the S
+    # trials swapped for a target that never moves. in n_noisy of the moving trials the drone
+    # sees the target with random noise (m) on its position, but is scored on the smooth path.
+    # returns the smooth target positions (S, n_ticks), the ones the drone sees (S, n_ticks)
+    # and the length each trial is scored with (S,).
+    lengths = trial_lengths(length, S)
+    chain   = gen_target_chain(lengths, limit, dt, rng, S, base_S=S)
+    still   = np.zeros(0, dtype=int)
+    if n_still > 0:
+        # spaced evenly over the trials, so the moving ones keep their spread of lengths
+        still = (np.arange(n_still) * S) // n_still
+        # start distance from 2 m to 10 m (5 m at the first curriculum stage), in the
+        # direction the chain's first waypoint already had
+        start = np.linspace(2.0, min(10.0, 0.5 * length), n_still)
+        first = chain[still, 0]
+        chain[still] = (first / np.abs(first) * start)[:, None]
+        # score these with the shortest length, where closeness is strictest
+        lengths[still] = min(MIN_LENGTH, length)
+    seen = chain.copy()
+    if n_noisy > 0:
+        # spaced evenly over the moving trials, so they cover short and long courses
+        moving = np.setdiff1d(np.arange(S), still)
+        # own random stream, so these trials don't change anything else drawn from rng
+        own_rng = rng.spawn(1)[0]
+        noisy  = moving[(np.arange(n_noisy) * len(moving)) // n_noisy]
+        jitter = own_rng.normal(0, noise, (2, n_noisy, chain.shape[1]))
+        seen[noisy] += jitter[0] + 1j * jitter[1]
+    return chain, seen, lengths
+
 def gen_target_chain(length, limit, dt, rng, S, base_S=16) -> np.ndarray:
     # purpose: to map every tick in sim to the position of target after touch.
     # length: one chain length for all trials, or an array with one per trial (S,).
@@ -231,6 +261,9 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     with open(config_path, 'rb') as f:
         _cfg = tomllib.load(f)
         S          = _cfg['trainer']['trials']      # trials per drone
+        n_still    = _cfg['trainer']['still_trials']   # trials whose target never moves
+        n_noisy    = _cfg['trainer']['noisy_trials']   # trials whose target looks jittery
+        noise      = _cfg['trainer']['target_noise']   # m, size of that jitter
         input_dim  = _cfg['network']['layers'][0]   # network observation width
         action_dim = _cfg['network']['layers'][-1]  # network action width
     dt = .016
@@ -276,8 +309,10 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # initialize targets
     rng = np.random.default_rng(seed)
     # get the target position every tick
-    lengths = trial_lengths(settings['length'], S)      # (S,) chain length per trial
-    tick_pos: np.ndarray = gen_target_chain(lengths, settings['limit'], dt, rng, S, base_S=S).astype(np.complex64)
+    # tick_pos is scored, tick_seen is what the drone sees. lengths: (S,) chain length per trial
+    tick_pos, tick_seen, lengths = training_courses(settings['length'], n_still, n_noisy, noise, settings['limit'], dt, rng, S)
+    tick_pos  = tick_pos.astype(np.complex64)
+    tick_seen = tick_seen.astype(np.complex64)
 
     # init brain
     Brain = brain(individuals)
@@ -423,7 +458,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         #   attitude [world]: 21. sin(angle) 22. cos(angle) 23. ang vel
         #   actuators [local/cmd]: 24. t1 angle 25. t2 angle 26. t1 thrust 27. t2 thrust (last tick)
         angle        = state_matrix[:, 2, :].real # type:ignore
-        target       = tick_pos[arangeS, ticks]
+        target       = tick_seen[arangeS, ticks]
         delta_world  = target - state_matrix[:, 0, :]
         cos_a, sin_a = np.cos(angle), np.sin(angle)
         to_body      = cos_a - 1j * sin_a          # world -> body rotation, reused below
@@ -447,7 +482,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
 
         # --- relative velocity (drone - target, local) ---
         prev_ticks  = np.maximum(ticks - 1, 0)
-        v_target    = (target - tick_pos[arangeS, prev_ticks]) / dt
+        v_target    = (target - tick_seen[arangeS, prev_ticks]) / dt
         v_target_local = v_target * to_body
         rel_vel = vel - v_target_local
         relvel_mag = np.abs(rel_vel)
@@ -503,6 +538,13 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
             action_matrix = Brain.forward(obs)
         else:
             action_matrix = Brain.forward(obs, alive=alive_drones, prev_actions=action_matrix)
+
+        # everything below is judged on the smooth path, not on the one the drone saw
+        target      = tick_pos[arangeS, ticks]
+        delta_world = target - state_matrix[:, 0, :]
+        dist        = np.abs(delta_world)
+        los_u       = delta_world / (dist + eps)
+        v_target    = (target - tick_pos[arangeS, prev_ticks]) / dt
 
         # PROGRESS SIMULATION --------------------------------------------------------------
         # check if touched waypoint

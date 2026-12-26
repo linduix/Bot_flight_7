@@ -27,7 +27,7 @@ import modules.hud as hud
 import modules.simulation.sim1 as sim1
 import modules.simulation.sim1_visual as vis
 from modules.batch_brain import brain
-from modules.simulation.sim1 import sim, approach_speed, gen_target_chain, trial_lengths, get_drone_conf, config_path
+from modules.simulation.sim1 import sim, approach_speed, training_courses, get_drone_conf, config_path
 from modules.evo_alg.mapElites import load_alg
 from modules.live import Listener, pick_featured
 
@@ -66,8 +66,10 @@ def fly(brains, settings, seed, **info):
     featured, stats = sim(featured, settings, seed=seed, ticks_per_drone=-1, log_per_tick=True)
     rel = stats['tick_rel']                              # drone - target
     N, S, T = rel.shape
-    lengths = trial_lengths(settings['length'], S)
-    chain   = gen_target_chain(lengths, settings['limit'], DT, np.random.default_rng(seed), S, base_S=S)
+    with open(config_path, 'rb') as f:
+        trainer = tomllib.load(f)['trainer']
+    chain, seen, lengths = training_courses(settings['length'], trainer['still_trials'], trainer['noisy_trials'],
+                                            trainer['target_noise'], settings['limit'], DT, np.random.default_rng(seed), S)
 
     # the target starts moving on first touch and advances one step per tick from there
     dist    = np.abs(rel)
@@ -102,7 +104,8 @@ def fly(brains, settings, seed, **info):
     split = np.cumsum([near, track, effort], axis=3)
     kept  = np.where(crashed < T, 0, split[..., -1])               # a crash scores 0 for the whole course
 
-    return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'v_target': v_target[:, :, :K],
+    return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'seen': seen[course, step][:, :, :K],
+            'v_target': v_target[:, :, :K],
             'chain': chain, 'lengths': lengths, 'crashed': crashed,
             'fitness': [d.fitness for d in featured],
             'score': np.cumsum(stats['tick_fit'], axis=2),         # running score
@@ -356,7 +359,7 @@ def viewport(pool, drones=None, listener=None):
                     vis.draw_drone(screen, state[i], drone_surf, thruster_surf, drone_conf,
                                    alpha=25 if crashed[i] else 90)
         vis.draw_drone(screen, state[hl], drone_surf, thruster_surf, drone_conf, alpha=80 if crashed[hl] else 255)
-        pg.draw.circle(screen, (100, 230, 100), vis.world_to_screen(target), 4)
+        pg.draw.circle(screen, (100, 230, 100), vis.world_to_screen(complex(live['seen'][hl, course, tick])), 4)     # as the drone sees it
 
         if arrows and not crashed[hl]:
             v, base, scale = {k: complex(a[tick]) for k, a in vectors.items()}, complex(state[hl, 0]), 0.4
