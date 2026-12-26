@@ -39,8 +39,8 @@ WINDOW  = 200                                # generations in the sliding graph
 SIDE, MARGIN = 232, 16                       # width of the side cards, gap to the window's edge
 VECTORS = (('Ideal velocity', (230, 90, 220)), ('Velocity', (80, 200, 255)),
            ('Ideal thrust', (255, 170, 40)), ('Actual thrust', (255, 80, 80)))
-SHARES  = (('Score', hud.ORANGE), ('Lost to jerky thrust', (240, 220, 90)), ('Lost to effort', hud.RED), ('Lost to track', (150, 110, 230)),
-           ('Lost to distance', hud.BLUE))
+PARTS   = (('Score', hud.ORANGE), ('Closeness', hud.BLUE), ('Track', (150, 110, 230)),
+           ('Effort', hud.GREEN), ('Smooth thrust', (240, 220, 90)))
 
 
 class Relay:
@@ -97,20 +97,17 @@ def fly(brains, settings, seed, **info):
     state = np.stack([pos, vel, angle, obs[..., 22], obs[..., 23], obs[..., 24],
                       obs[..., 25] + 1j * obs[..., 26]], axis=-1).astype(np.complex64)
 
-    # where each tick's perfect score of 1 went. sim1.py multiplies four parts into the score (same
-    # constants as its FINAL score), so each loss is what that part took off the ones before it.
-    close  = 0.10 + 0.90 * stats['tick_scale'] / DT * stats['tick_discount']
-    track  = 0.30 + 0.70 * stats['tick_track'] / DT
-    effort = 0.60 + 0.40 * stats['tick_effort'] / DT
-    smooth = stats['tick_smooth']
-    shares = np.stack([close * track * effort * smooth, close * track * effort * (1 - smooth), close * track * (1 - effort), close * (1 - track), 1 - close])
+    # the score and the four parts sim1.py multiplies into it, each from 0 to 1 (before their floors)
+    parts = np.stack([stats['tick_fit'] / DT, stats['tick_scale'] / DT * stats['tick_discount'], stats['tick_track'] / DT,
+                      stats['tick_effort'] / DT, 1 - (1 - stats['tick_smooth']) / 0.80])     # 0.80 = sim1.py's JERK_COST
+    parts = np.cumsum(parts, axis=-1) / K                          # running totals, 1 = perfect for the whole flight
 
     return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'seen': seen[course, step][:, :, :K],
             'v_target': v_target[:, :, :K],
             'chain': chain, 'lengths': lengths, 'crashed': crashed,
             'fitness': [d.fitness for d in featured],
             'score': np.cumsum(stats['tick_fit'], axis=2),         # running score
-            'shares': shares,                                      # [share, drone, course, tick], adds up to 1
+            'parts': parts,                                        # [part, drone, course, tick], 0 to 1
             'distance': dist.mean(axis=(1, 2))}
 
 
@@ -177,13 +174,17 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
         ('Score so far', 'crashed, 0%' if crashed[hl] else f'{score:.0%}')], extra=18)
     hud.progress(screen, inner, top + 5, w, (tick + 1) / flight['state'].shape[2])
 
-    # the best drone's score on this course as it flies, and what cost it the rest. it stops at a crash.
-    T      = flight['state'].shape[2]
-    shares = flight['shares'][:, hl, course, :min(tick + 1, flight['crashed'][hl, course])]
-    rows   = [(name, f'{part:.0%}', color) for (name, color), part in zip(SHARES, shares.mean(axis=1))]
-    rows  += [('Fitness so far', '0, crashed' if crashed[hl] else f"{flight['score'][hl, course, tick]:.2f}")]
-    top, below = hud.card(screen, x, below, SIDE, 'Score, this flight', rows, extra=136)
-    hud.stacked_graph(screen, inner, top + 4, w, 124, shares, T, [color for _, color in SHARES])
+    # the best drone's score on this course as it flies, and its four parts: running totals, as a share of
+    # the most each could earn over the whole flight. the lines stop at a crash.
+    T     = flight['state'].shape[2]
+    parts = flight['parts'][:, hl, course, :min(tick + 1, flight['crashed'][hl, course])]
+    colors = [color for _, color in PARTS]
+    top, below = hud.card(screen, x, below, SIDE, 'Score, this flight',
+                          [(name, f'{values[-1]:.0%}', color) for (name, color), values in zip(PARTS[1:], parts[1:])], extra=222)
+    hud.write(screen, 'Score', inner, top + 9)
+    hud.write(screen, '0%, crashed' if crashed[hl] else f'{parts[0, -1]:.0%}', inner + w, top + 9, bold=True, align=1)
+    hud.line_graph(screen, inner, top + 19, w, 80, parts[:1], T, colors[:1])
+    hud.line_graph(screen, inner, top + 109, w, 108, parts[1:], T, colors[1:])
 
     # the archive split 3x3: each lit square is one of the drones on screen
     top, _ = hud.card(screen, x, below, SIDE, 'Place in archive', extra=84)

@@ -115,18 +115,15 @@ def graph(values, w, h):
     return shrink(fill)
 
 
-def stacked_graph(screen, x, y, w, h, shares, total, colors):
-    """Stacked areas growing from left to right. shares: [area, tick], bottom first, adding up to 1.
+def line_graph(screen, x, y, w, h, lines, total, colors):
+    """Lines growing from left to right. lines: [line, tick], 0 (bottom) to 1 (top).
     total: ticks across the full width. Redrawn every frame, so it isn't cached."""
     surf = canvas(w, h)
     surf.fill(RAISED)
-    ticks = range(0, shares.shape[1], total // w + 1)        # at most one point per pixel
+    ticks = range(0, lines.shape[1], total // w + 1)            # at most one point per pixel
     if len(ticks) > 1:
-        xs = [t * w * SS / total for t in ticks]
-        # top area first, each lower one is drawn over it
-        for level, color in reversed(list(zip(shares.cumsum(axis=0)[:, ticks].tolist(), colors))):
-            line = [(px, (1 - v) * h * SS) for px, v in zip(xs, level)]
-            pg.draw.polygon(surf, color, line + [(xs[-1], h * SS), (0, h * SS)])
+        for values, color in zip(lines, colors):
+            pg.draw.lines(surf, color, False, [(t * w * SS / total, (2 + (h - 4) * (1 - float(values[t]))) * SS) for t in ticks], 2 * SS)
     screen.blit(shrink(surf), (x, y))
 
 
