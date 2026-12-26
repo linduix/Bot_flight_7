@@ -640,10 +640,10 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         # touching it slowly loses the closeness, down to its floor.
         close = CLOSE_FLOOR + (1.0 - CLOSE_FLOOR) * prox * discount
         score = close * (TRACK_FLOOR + (1.0 - TRACK_FLOOR) * track) * (EFFORT_FLOOR + (1.0 - EFFORT_FLOOR) * effort)
-        # smoothness: charges for sudden switches in thrust, not for moving it steadily
+        # smoothness: charges for sudden switches in thrust, not for moving it steadily. the jerkier thruster counts
         thrust = np.stack([t1_thrust, t2_thrust])           # (2, N, S)
         change = thrust - prev_thrust
-        smooth = 1.0 - JERK_COST * np.abs(change - prev_change).mean(axis=0) / max_jerk
+        smooth = 1.0 - JERK_COST * np.abs(change - prev_change).max(axis=0) / max_jerk
         prev_thrust, prev_change = thrust, change
         score  = score * smooth
         fitness_velo += dt * score                          # (N, S) final fitness
