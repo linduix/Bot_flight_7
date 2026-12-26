@@ -90,18 +90,15 @@ if __name__ == "__main__":
 
     # score contributions (keep the constants in sync with sim1.py). pre-gate = the
     # component's raw quality in [0,1] (what it achieved); post-gate = its actual
-    # additive contribution to the per-tick score in the room closeness leaves:
-    #   near  = NEAR_CAP * prox * discount
-    #   score = near + LAMBDA(1-near) * (TRACK_SHARE*track + EFFORT_SHARE*effort)
-    NEAR_CAP      = 0.80
-    LAMBDA_BRIDGE = 0.95
-    TRACK_SHARE   = 0.70
-    EFFORT_SHARE  = 0.30
-    room        = LAMBDA_BRIDGE * (1.0 - NEAR_CAP * scale_signal * discount_signal)
+    # additive contribution to the per-tick score. the score is a product, so track adds
+    # on top of closeness alone, and effort adds on top of both:
+    #   close = 0.1 + 0.9 * prox * discount
+    #   score = close * (0.3 + 0.7 * track) * (0.6 + 0.4 * effort) * smooth
+    close       = (0.10 + 0.90 * scale_signal * discount_signal) * stats['tick_smooth'][best_d, best_s]
     track_pre   = track_signal
-    track_post  = room * TRACK_SHARE * track_signal
+    track_post  = close * 0.70 * track_signal * 0.60
     effort_pre  = effort_signal
-    effort_post = room * EFFORT_SHARE * effort_signal
+    effort_post = close * (0.30 + 0.70 * track_signal) * 0.40 * effort_signal
 
     cum_fit  = np.cumsum(fit_signal)
     time     = np.arange(T) * dt

@@ -300,6 +300,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         tick_track_raw       = np.zeros((N, S, T_alloc), dtype=np.float32)  # pre-EMA
         tick_effort_raw      = np.zeros((N, S, T_alloc), dtype=np.float32)  # pre-criticality, pre-EMA
         tick_effort_weighted = np.zeros((N, S, T_alloc), dtype=np.float32)  # post-criticality, pre-EMA
+        tick_smooth          = np.zeros((N, S, T_alloc), dtype=np.float32)  # smoothness factor of the score
         tick_discount        = np.zeros((N, S, T_alloc), dtype=np.float32)  # time-pressure decay, gamma**ticks_since_touch
         # drone position in the target's frame (drone - target, complex). |tick_rel|
         # gives distance-to-target; the complex value itself is the target-centered
@@ -365,8 +366,8 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     # TIME PRESSURE: ticks since the drone was last INSIDE the target (resets to 0 on
     # every touch, instantaneous — not the latched `toggle`). discount = touch_gamma **
     # ticks_since_touch, halving every 1/5 of the episode. applied to the PROXIMITY
-    # component only (not bridge): the static-closeness floor decays but flying the
-    # guidance law (track) keeps paying — kills the pre-touch hover-near-target farm.
+    # component only: waiting near the target without touching it loses its closeness,
+    # which kills the pre-touch hover-near-target farm.
     ticks_since_touch = np.zeros((N, S), dtype=np.int64)
     halflife_ticks    = max(1.0, np.ceil(settings['limit'] / dt) / 5.0)
     touch_gamma       = float(0.5 ** (1.0 / halflife_ticks))
@@ -388,11 +389,14 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     floor = 0.5    # hover tolerance for the tracking scale, m/s
     effort_floor = 0.05 * max_a * dt  # 5% of the dv budget; min divisor so near-zero err_v doesn't demand impossible precision
 
-    # score weights. closeness comes first, track and effort share the room it leaves.
-    NEAR_CAP      = 0.80  # most of the score closeness can earn. the rest is always left for flying well
-    LAMBDA_BRIDGE = 0.95  # fraction of the room left by closeness that track and effort may fill
-    TRACK_SHARE   = 0.70  # track's share of the bridge
-    EFFORT_SHARE  = 0.30  # effort's share of the bridge. the two shares add up to 1
+    # score = closeness * track * effort. each part is lifted to a floor so a bad one can't
+    # wipe out the others. a higher floor means the part matters less.
+    CLOSE_FLOOR   = 0.10  # closeness can cost up to 90% of the score
+    TRACK_FLOOR   = 0.30  # track can cost up to 70%
+    EFFORT_FLOOR  = 0.60  # effort can cost up to 40%
+    CLOSE_ENOUGH  = 0.15  # m, full closeness anywhere inside this distance
+    JERK_COST     = 0.80  # share of the score lost when thrust flips direction at full rate every tick
+    max_jerk      = 2 * drone_conf['th_actuation_rate'] * dt   # biggest change of thrust change in one tick
     TAU_EFFORT    = 0.35  # s, time over which effort asks for leftover velocity error to be closed
 
     # scale shape: f(x) = 1/(K·(x+A)) − A   where x = dist/L (normalized).
@@ -406,6 +410,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     prev_los   = None
     prev_vel   = None
     prev_ideal_vel = None
+    prev_thrust, prev_change = hover, 0.0   # for the smoothness part of the score
     # single-pole EMAs over the score components, both seeded at 1.0 so a startup transient
     # doesn't punish a smooth controller. effort uses a long K=16 window; tracking a tight
     # K=4 window — velocity error is noisy and needs smoothing, but a short horizon keeps it
@@ -624,23 +629,22 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         ema_effort = alpha_effort * effort_raw + (1.0 - alpha_effort) * ema_effort
         effort = ema_effort
 
-        # FINAL score = closeness first, then a fixed blend of tracking and effort.
-        # closeness earns up to NEAR_CAP; the bridge (70% track, 30% effort) may fill
-        # LAMBDA_BRIDGE of whatever closeness leaves open, so flying well matters most far
-        # out and still counts on the target. closeness is never vetoed. per-tick score
-        # stays in [0,1]; the most a drone can earn is 0.99 (on target, perfect bridge). ---
-        x_norm = dist * inv_L
+        # FINAL score = closeness * track * effort * smoothness, floors as above. per-tick score
+        # stays in [0, 1]. inside CLOSE_ENOUGH closeness is full, so getting even closer
+        # can't pay for jittery thrust. ---
+        x_norm = np.maximum(dist - CLOSE_ENOUGH, 0.0) * inv_L
         prox = np.maximum(0.0, 1.0 / (SCALE_K * (x_norm + SCALE_A)) - SCALE_A)
 
-        bridge = TRACK_SHARE * track + EFFORT_SHARE * effort
-        # time-pressure discount applied to PROXIMITY ONLY. bridge fills the (1 - near)
-        # headroom so the score stays in [0,1] and bridge gains headroom as prox decays:
-        # the static closeness floor bleeds away, but tracking the guidance law (which
-        # points at the target whenever you're outside it) remains fully paid. removes the
-        # pre-touch hover-near-target exploit without vetoing legitimate proximity.
-        prox_eff = prox * discount
-        near     = NEAR_CAP * prox_eff
-        score    = near + LAMBDA_BRIDGE * (1.0 - near) * bridge
+        # time-pressure discount applied to PROXIMITY ONLY: waiting near the target without
+        # touching it slowly loses the closeness, down to its floor.
+        close = CLOSE_FLOOR + (1.0 - CLOSE_FLOOR) * prox * discount
+        score = close * (TRACK_FLOOR + (1.0 - TRACK_FLOOR) * track) * (EFFORT_FLOOR + (1.0 - EFFORT_FLOOR) * effort)
+        # smoothness: charges for sudden switches in thrust, not for moving it steadily
+        thrust = np.stack([t1_thrust, t2_thrust])           # (2, N, S)
+        change = thrust - prev_thrust
+        smooth = 1.0 - JERK_COST * np.abs(change - prev_change).mean(axis=0) / max_jerk
+        prev_thrust, prev_change = thrust, change
+        score  = score * smooth
         fitness_velo += dt * score                          # (N, S) final fitness
         track_velo   += dt * track                          # ema-smoothed track quality (undiscounted)
         effort_velo  += dt * effort                         # ema-smoothed effort quality (undiscounted)
@@ -692,6 +696,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
             tick_track_raw      [:, :, total_ticks] = dt * track_raw
             tick_effort_raw     [:, :, total_ticks] = dt * effort_raw        # raw effort, pre-EMA
             tick_effort_weighted[:, :, total_ticks] = dt * effort_raw        # criticality removed; == raw
+            tick_smooth         [:, :, total_ticks] = smooth
             tick_discount       [:, :, total_ticks] = discount               # time-pressure decay (unscaled)
             tick_rel            [:, :, total_ticks] = -delta_world           # drone pos in target frame
 
@@ -794,6 +799,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         stats_out['tick_track_raw']       = tick_track_raw      [:, :, :total_ticks]
         stats_out['tick_effort_raw']      = tick_effort_raw     [:, :, :total_ticks]
         stats_out['tick_effort_weighted'] = tick_effort_weighted[:, :, :total_ticks]
+        stats_out['tick_smooth']          = tick_smooth         [:, :, :total_ticks]
         stats_out['tick_discount']        = tick_discount       [:, :, :total_ticks]
         stats_out['tick_rel']             = tick_rel            [:, :, :total_ticks]
         stats_out['dt']                   = dt
