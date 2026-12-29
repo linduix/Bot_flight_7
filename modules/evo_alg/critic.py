@@ -36,7 +36,7 @@ class Critic():
             "opt": self.optimizer.state_dict(),
         }, path)
 
-    def train(self, buffer, brain):
+    def learn(self, buffer, brain):
         # buffer shape: n rows, 60 columns
         # buffer description: current state 0-26, current action 27-30, reward 31, next state 32-58, crashed 59
         inputs = buffer[:, 0:31]

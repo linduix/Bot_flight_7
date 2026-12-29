@@ -5,6 +5,10 @@ from modules import checkpoint
 from typing import cast
 import numpy as np
 import tomllib
+import os
+import torch
+from modules.batch_brain import brain
+from modules.evo_alg.critic import Critic
 
 class MAB():
     def __init__(self, arms: list[str]) -> None:
@@ -157,6 +161,11 @@ class algorithm():
         critic = config['critic']
         self.buffer = ReplayBuffer(cap   = int(critic['buffer_cap'] * critic['tuples_per_gen']),
                                    width = 2 * layers[0] + layers[-1] + 2)
+
+        if os.path.exists('data/critic.pt'):
+            self.critic = Critic('data/critic.pt')
+        else:
+            self.critic = Critic()
 
         # Bench rotation bandit design
         self.emitter_batch_size = 50
@@ -314,6 +323,16 @@ class algorithm():
         occupied = self.archive.fit > -np.inf
         stats['coverage']     = int(occupied.sum()) / (self.archive.res * self.archive.res)
         stats['archive_best'] = float(self.archive.fit[occupied].max()) if occupied.any() else None
+
+        # train the critic on past flights, with the best drone as the pilot
+        best = self.elites(top=1)
+        if best:
+            pilot = brain(best)
+            for _ in range(200):
+                batch = torch.from_numpy(self.buffer.sample(256))
+                self.critic.learn(batch, pilot)
+            os.makedirs('data', exist_ok=True)
+            self.critic.save('data/critic.pt')
 
         # increment gen
         self.gen += 1
