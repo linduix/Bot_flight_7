@@ -174,7 +174,7 @@ class algorithm():
         # drones each arm makes per generation
         self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
         # an arm type gets no new arms once it holds this many drones. no entry = no limit
-        self.arm_cap  = {'critic': 50}
+        self.arm_cap  = {'critic': 100}
         self.bench = {
             'cma_improv': arms.cma_improv,
             'cma_fit'   : arms.cma_fit,
