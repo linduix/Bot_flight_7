@@ -181,8 +181,7 @@ class algorithm():
             'random'    : arms.random,
             'gaussian'  : arms.gaussian,
             'iso'       : arms.iso,
-            # uncomment to switch the critic arm on, once Critic.train is written:
-            # 'critic'    : lambda: arms.critic(self.critic, self.buffer, self.archive, self.free_cells(), self.arm_size['critic']),
+            'critic'    : lambda: arms.critic(self.critic, self.buffer, self.archive, self.free_cells(), self.arm_size['critic']),
         }
 
         self.bandit = MAB(list(self.bench.keys()))
