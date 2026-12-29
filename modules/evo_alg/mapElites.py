@@ -186,6 +186,7 @@ class algorithm():
         }
 
         self.bandit = MAB(list(self.bench.keys()))
+        self.arm_stats: dict[str, dict] = {}   # last gen's drones and success per arm type, for the live view
 
     def propose(self, qty, Mpool=None) -> tuple[ list[Individual], dict ]:
         # initial bootsrap
@@ -331,6 +332,7 @@ class algorithm():
         for k, n in made.items():
             if n > 0:
                 bandit_score[k] /= n
+        self.arm_stats = {k: {'made': n, 'success': bandit_score[k] if n > 0 else None} for k, n in made.items()}
 
         # update the bandit. types with no seat weren't tried, so their average stays put
         if self.gen > 0:
@@ -403,7 +405,16 @@ class algorithm():
         # drones for the live viewer, their (row, col) on its 3x3 screen, and the alg's own stats
         featured, coords, _ = pick_featured(self.archive.indv)
         coverage = np.isfinite(self.archive.fit).mean()
-        return featured, coords, {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage)}
+        stats = {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
+                 'arms': self.arm_stats, 'critic_cap': self.arm_cap['critic']}
+        top = self.elites(top=1)
+        if top:
+            stats['best_arm'] = top[0].tag
+        if self.buffer.size > 0:
+            # the critic's average guess of the reward still to come
+            with torch.no_grad():
+                stats['critic_guess'] = float(self.critic.net(torch.from_numpy(self.buffer.sample(256)[:, :31])).mean())
+        return featured, coords, stats
 
     def log(self, propose_stats, update_stats) -> tuple[str, str]:
         # the alg's own lines of the generation log: (propose, update)

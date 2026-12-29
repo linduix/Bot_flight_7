@@ -39,6 +39,9 @@ WINDOW  = 200                                # generations in the sliding graph
 SIDE, MARGIN = 232, 16                       # width of the side cards, gap to the window's edge
 VECTORS = (('Ideal velocity', (230, 90, 220)), ('Velocity', (80, 200, 255)),
            ('Ideal thrust', (255, 170, 40)), ('Actual thrust', (255, 80, 80)))
+ARMS    = {'cma_improv': 'CMA improve', 'cma_fit': 'CMA fitness', 'random': 'Random', 'gaussian': 'Gaussian',
+           'iso': 'ISO', 'critic': 'Critic'}
+ARM_WINDOW = 100                             # generations in an arm's small line
 PARTS   = (('Score', hud.ORANGE), ('Closeness', hud.BLUE), ('Track', (150, 110, 230)),
            ('Effort', hud.GREEN), ('Smooth thrust', (240, 220, 90)))
 
@@ -142,6 +145,8 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
     x, y, w = MARGIN, MARGIN, SIDE - 2 * hud.PAD
     inner   = x + hud.PAD
     stats, best = view['stats'], view['best']
+    arms = (stats or {}).get('arms')             # missing from older trainers
+    graph_h = 60 if arms else 110                # leaves room for the arms card
 
     top, below = hud.card(screen, x, y, SIDE, 'Generation', extra=34)
     hud.write(screen, f"{view['gen']:,}", inner, top + 14, 28)
@@ -154,14 +159,20 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
         rows += [('Archive filled', f"{stats['coverage']:.0%}"), ('Time per generation', f"{stats['gen_time']:.1f} s"),
                  ('Last update', f"{view['age']:.0f} s ago")]
     shown = tuple(best if view['whole'] else best[-WINDOW:])
-    graph_rect = pg.Rect(inner, below + 38, w, 110) if len(shown) > 1 else None
-    top, below = hud.card(screen, x, below, SIDE, 'Training', rows, extra=136 if graph_rect else 0)
+    graph_rect = pg.Rect(inner, below + 38, w, graph_h) if len(shown) > 1 else None
+    top, below = hud.card(screen, x, below, SIDE, 'Training', rows, extra=graph_h + 26 if graph_rect else 0)
     if graph_rect:
-        screen.blit(hud.graph(shown, w, 110), graph_rect)
+        screen.blit(hud.graph(shown, w, graph_h), graph_rect)
         text = 'since opening' if view['whole'] else f'last {len(shown)} generations'
-        hud.write(screen, f'Best fitness, {text}', x + SIDE // 2, top + 121, 12, align=0.5)
+        hud.write(screen, f'Best fitness, {text}', x + SIDE // 2, top + graph_h + 11, 12, align=0.5)
     if vectors:
-        hud.card(screen, x, below, SIDE, 'Vectors', [(name, '', color) for name, color in vectors])
+        top, below = hud.card(screen, x, below, SIDE, 'Vectors', extra=2 * hud.ROW)
+        for k, (name, color) in enumerate(vectors):
+            left, mid = inner + 106 * (k % 2), top + hud.ROW * (k // 2) + hud.ROW // 2
+            screen.blit(hud.box(10, 10, color, 5), (left, mid - 5))
+            hud.write(screen, name, left + 15, mid, 13)
+    if arms:
+        draw_arms(screen, x, below, stats, view['arm_history'])
 
     x = vis.SCREEN_W - MARGIN - SIDE
     inner = x + hud.PAD
@@ -192,6 +203,35 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
         color = hud.ORANGE if (i, j) == view['coords'][hl] else (150, 150, 150) if (i, j) in view['coords'] else hud.RAISED
         screen.blit(hud.box(42, 24, color, 6), (x + SIDE // 2 - 66 + 45 * j, top + 4 + 27 * i))
     return graph_rect
+
+
+def draw_arms(screen, x, y, stats, history):
+    """One row per arm: drones made this generation, success over time, success now. Orange made the best drone."""
+    arms, row = stats['arms'], 19
+    maker = stats.get('best_arm')
+    notes = [('Best drone made by', ARMS.get(maker, maker) if maker else '-')]
+    if 'critic' in arms:
+        notes.append(('Critic drones', f"{arms['critic']['made']} of {stats['critic_cap']}"))
+    if 'critic_guess' in stats:
+        notes.append(("Critic's expected reward", f"{stats['critic_guess']:.2f}"))
+
+    top, _ = hud.card(screen, x, y, SIDE, 'Arms', extra=row * (len(arms) + len(notes)))
+    left, right = x + hud.PAD, x + SIDE - hud.PAD
+    most = max(arm['made'] for arm in arms.values()) or 1
+    for k, (tag, arm) in enumerate(arms.items()):
+        mid   = top + row * k + row // 2
+        color = hud.ORANGE if tag == maker else hud.WHITE
+        hud.write(screen, ARMS.get(tag, tag), left, mid, 12, color=color)
+        hud.write(screen, str(arm['made']), left + 96, mid, 12, bold=True, align=1)
+        if arm['made']:
+            screen.blit(hud.box(max(4, round(32 * arm['made'] / most)), 8, color if tag == maker else hud.BLUE, 2), (left + 100, mid - 4))
+        screen.blit(hud.spark(tuple(history.get(tag, ())), 36, 14, color), (left + 136, mid - 7))
+        success = '-' if arm['success'] is None else f"{arm['success']:.0%}"
+        hud.write(screen, success, right, mid, 12, bold=True, align=1)
+    for k, (name, value) in enumerate(notes, len(arms)):
+        mid = top + row * k + row // 2
+        hud.write(screen, name, left, mid, 12)
+        hud.write(screen, value, right, mid, 12, bold=True, align=1)
 
 
 def live_badge(listener, stats, age):
@@ -238,6 +278,7 @@ def viewport(pool, drones=None, listener=None):
     dirty = drones is not None                      # drones or seed changed since the last job
     course, clock_tick = 0, 0.0                     # clock_tick has fractions in slow motion
     best = []                                       # history: one entry per generation
+    arm_history = {}                                # each arm's success in the last generations
     buttons = {}                                    # key: rect, from the last frame drawn
     vectors = fit = None
 
@@ -267,6 +308,8 @@ def viewport(pool, drones=None, listener=None):
             featured, new_coords, live_stats = update
             live_at  = time.monotonic()
             best.append(live_stats['best'])
+            for tag, arm in live_stats.get('arms', {}).items():
+                arm_history[tag] = (arm_history.get(tag, []) + [arm['success']])[-ARM_WINDOW:]
             # a trainer from before viewport.py sends only the length. gusts start at the second
             # curriculum step (10 * 1.05^2 = 11.025).
             length   = live_stats['length']
@@ -374,7 +417,7 @@ def viewport(pool, drones=None, listener=None):
                 'length': newest['settings']['length'], 'distance': newest['distance'][np.argmax(newest['fitness'])],
                 'coords': live['coords'], 'stats': live_stats, 'age': age, 'whole': whole,
                 'badge': live_badge(listener, live_stats, age),
-                'best': best or [max(flight['fitness'])]}
+                'best': best or [max(flight['fitness'])], 'arm_history': arm_history}
         graph_rect = draw_dashboard(screen, view, live, hl, course, tick, crashed, VECTORS if arrows else ())
 
         courses = 'own courses' if live['own'] else 'training courses'
