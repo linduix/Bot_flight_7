@@ -115,18 +115,6 @@ def graph(values, w, h):
     return shrink(fill)
 
 
-@lru_cache(16)
-def spark(values, w, h, color):
-    """Tiny line from 0 to its own highest value, newest at the right. None = no value that generation."""
-    surf = canvas(w, h)
-    top  = max((v for v in values if v is not None), default=0) or 1
-    points = [(i * (w * SS - 1) / max(len(values) - 1, 1), (1 + (h - 2) * (1 - v / top)) * SS)
-              for i, v in enumerate(values) if v is not None]
-    if len(points) > 1:
-        pg.draw.lines(surf, color, False, points, SS + SS // 2)
-    return shrink(surf)
-
-
 def line_graph(screen, x, y, w, h, lines, total, colors):
     """Lines growing from left to right. lines: [line, tick], 0 (bottom) to 1 (top).
     total: ticks across the full width. Redrawn every frame, so it isn't cached."""

@@ -10,6 +10,9 @@ import torch
 from modules.batch_brain import brain
 from modules.evo_alg.critic import Critic
 
+ARM_WINDOW = 100   # generations the live view's arm numbers cover
+
+
 class MAB():
     def __init__(self, arms: list[str]) -> None:
         self.decay = 0.99
@@ -186,6 +189,8 @@ class algorithm():
 
         self.bandit = MAB(list(self.bench.keys()))
         self.arm_stats: dict[str, dict] = {}   # last gen's drones and success per arm type, for the live view
+        # per gen, newest last: {arm type: (drones flown, drones that got in, fitness gained)}. display only.
+        self.arm_history: list[dict[str, tuple]] = []
 
     def propose(self, qty, Mpool=None) -> tuple[ list[Individual], dict ]:
         # initial bootsrap
@@ -250,6 +255,7 @@ class algorithm():
         instance_updates  = {i: 0  for i in instance_indvs}  # archive inserts per stateful instance this gen
 
         stats = {'discoveries': 0, 'updates': 0, 'bandit_score': bandit_score}
+        gained = {k: 0.0 for k in self.bench.keys()}   # fitness added over the drones replaced, per type
         max_contrib = 0.0  # biggest single-individual contribution this batch
         for i in individuals:
             if i.tag in made:
@@ -277,6 +283,10 @@ class algorithm():
                     else:
                         contrib = i.fitness**2 - old_fit**2       # type:ignore
                     bandit_score[i.tag] += 1
+                    # filling an empty cell replaces nobody, so it counts as getting in but adds no gain.
+                    # its whole fitness would drown out every real improvement.
+                    if not was_empty:
+                        gained[i.tag] += float(delta)
                     max_contrib = max(max_contrib, contrib)
 
             # give feedback to any stateful instances
@@ -325,6 +335,11 @@ class algorithm():
         # if max_contrib > 0:
         #     for k in bandit_score:
         #         bandit_score[k] /= max_contrib
+
+        # gen 0 is the random bootstrap, not an arm's work
+        if self.gen > 0:
+            self.arm_history.append({k: (n, int(bandit_score[k]), gained[k]) for k, n in made.items()})
+            self.arm_history = self.arm_history[-ARM_WINDOW:]
 
         # score = share of the type's own drones that got into the archive, so neither
         # the number of arms nor their size is an advantage
@@ -391,7 +406,7 @@ class algorithm():
 
     def state(self) -> dict:
         # what a checkpoint keeps
-        return {'archive': self.archive, 'gen': self.gen}
+        return {'archive': self.archive, 'gen': self.gen, 'arm_history': self.arm_history}
 
     def load_state(self, data: dict):
         # new checkpoints store only the archive + gen; old ones store the whole alg
@@ -399,13 +414,19 @@ class algorithm():
         self.archive     = data['archive'] if 'archive' in data else data['alg'].archive
         self.archive.res = res
         self.gen         = data['gen']     if 'gen'     in data else data['alg'].gen
+        self.arm_history = data.get('arm_history', [])     # missing from older checkpoints
 
     def live_view(self) -> tuple:
         # drones for the live viewer, their (row, col) on its 3x3 screen, and the alg's own stats
         featured, coords, _ = pick_featured(self.archive.indv)
         coverage = np.isfinite(self.archive.fit).mean()
+        # add each arm's totals over the last ARM_WINDOW gens to its last-gen numbers
+        arm_stats = {}
+        for k, last in self.arm_stats.items():
+            flown, got_in, gain = (sum(gen.get(k, (0, 0, 0.0))[i] for gen in self.arm_history) for i in range(3))
+            arm_stats[k] = {**last, 'flown': flown, 'got_in': got_in, 'gain': gain}
         stats = {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
-                 'arms': self.arm_stats, 'critic_cap': self.arm_cap['critic']}
+                 'arms': arm_stats, 'arm_gens': len(self.arm_history), 'critic_cap': self.arm_cap['critic']}
         top = self.elites(top=1)
         if top:
             stats['best_arm'] = top[0].tag
