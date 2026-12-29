@@ -39,14 +39,15 @@ class MAB():
             exploration = np.sqrt(0.1 * np.log(self.total_pulls) / stats['pulls'])
             stats['value'] = stats['score'] + exploration
 
-    def pull(self, qty: int) -> list[str]: # dict[str, int]:
+    def pull(self, qty: int, skip=()) -> list[str]: # dict[str, int]:
+        # skip: arms that can't be picked right now
         budget = {k: 0 for k in self.arms}
         pulls = []
 
         for _ in range(qty):
             self.recompute_values()
             # get for arm with most value
-            best = max(self.arms, key=lambda k: self.arms[k]['value'])
+            best = max((k for k in self.arms if k not in skip), key=lambda k: self.arms[k]['value'])
 
             # increment the budget + pulls
             budget[best]     += 1
@@ -168,16 +169,20 @@ class algorithm():
             self.critic = Critic()
 
         # Bench rotation bandit design
-        self.emitter_batch_size = 50
-        self.max_active = 0  # derived from population in propose()
         self.active: list[object] = []
-        self.stateful = {'cma_improv', 'cma_fit'}
+        self.stateful = {'cma_improv', 'cma_fit', 'critic'}
+        # drones each arm makes per generation
+        self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
+        # an arm type gets no new arms once it holds this many drones. no entry = no limit
+        self.arm_cap  = {'critic': 50}
         self.bench = {
             'cma_improv': arms.cma_improv,
             'cma_fit'   : arms.cma_fit,
             'random'    : arms.random,
             'gaussian'  : arms.gaussian,
             'iso'       : arms.iso,
+            # uncomment to switch the critic arm on, once Critic.train is written:
+            # 'critic'    : lambda: arms.critic(self.critic, self.buffer, self.archive, self.free_cells(), self.arm_size['critic']),
         }
 
         self.bandit = MAB(list(self.bench.keys()))
@@ -189,27 +194,27 @@ class algorithm():
             proposition: list[Individual] = arms.random(self.archive, qty)
             return proposition, {'active': 1, 'random': 1}
 
-        # cap active emitters so total proposals (max_active * emitter_batch_size)
-        # stay within the population budget
-        self.max_active = qty // self.emitter_batch_size
-
-        # evict dead stateful emitters, freeing slots for the bandit to refill
+        # evict dead stateful emitters, freeing room for the bandit to refill
         self.active = [inst for inst in self.active if not getattr(inst, 'kill', False)]
 
-        # spawn new emitters to fill vacant slots
-        qty_short = self.max_active - len(self.active)
-        pulls = self.bandit.pull(qty_short)
-        proposition: list[Individual] = []
+        # drones the surviving arms will make
+        held = {k: 0 for k in self.bench}
+        for inst in self.active:
+            held[inst.tag] += self.arm_size[inst.tag]
 
-        for pull in pulls:
+        # pull arms until the drones add up to the population. the last arm can go slightly over.
+        while sum(held.values()) < qty:
+            pull = self.bandit.pull(1, skip=self.unavailable(held))[0]
             if pull in self.stateful:
                 instance = self.bench[pull]()
             else:
                 instance = arms.stateless_wrapper(self.bench[pull])
             self.active.append(instance)
+            held[pull] += self.arm_size[pull]
 
+        proposition: list[Individual] = []
         for i, instance in enumerate(self.active):
-            indvs = instance.ask(self.archive, self.emitter_batch_size)
+            indvs = instance.ask(self.archive, self.arm_size[instance.tag])
             for ind in indvs:
                 ind.instance = i
             proposition.extend(indvs)
@@ -219,12 +224,25 @@ class algorithm():
             counts[inst.tag] = counts.get(inst.tag, 0) + 1
         return proposition, {'active': len(self.active), **counts}
 
+    def unavailable(self, held: dict[str, int]) -> set[str]:
+        # arms the bandit can't pull now: at their cap, or a critic arm without enough free cells to pick from
+        out = {k for k, cap in self.arm_cap.items() if held.get(k, 0) >= cap}
+        if 'critic' in self.bench and len(self.free_cells()) < self.arm_size['critic']:
+            out.add('critic')
+        return out
+
+    def free_cells(self) -> list[tuple[int, int]]:
+        # filled archive cells that no live critic arm picked its drones from
+        taken  = {cell for inst in self.active if inst.tag == 'critic' for cell in inst.cells}
+        filled = np.argwhere(np.isfinite(self.archive.fit)).tolist()
+        return [(r, c) for r, c in filled if (r, c) not in taken]
 
     def update(self, individuals: list[Individual], sim_stats: dict):
         self.buffer.add(sim_stats.get('buffer'))
 
         bandit_score = {k: 0.0 for k in self.bench.keys()}
         seats        = {k: 0   for k in self.bench.keys()}   # active instances per type this gen
+        made         = {k: 0   for k in self.bench.keys()}   # drones per type this gen
         for inst in self.active:
             seats[inst.tag] += 1
         self.archive.curi_decay = 0.1 ** (8/self.batch_size) # curiosity decay factor
@@ -234,6 +252,8 @@ class algorithm():
         stats = {'discoveries': 0, 'updates': 0, 'bandit_score': bandit_score}
         max_contrib = 0.0  # biggest single-individual contribution this batch
         for i in individuals:
+            if i.tag in made:
+                made[i.tag] += 1
             idx, idy = self.archive.coordinates(i)
             was_empty = self.archive.fit[idx, idy] == -np.inf
             delta = self.archive.insert(i)
@@ -256,7 +276,7 @@ class algorithm():
                         contrib = (i.fitness - old_fit)**2        # type:ignore
                     else:
                         contrib = i.fitness**2 - old_fit**2       # type:ignore
-                    bandit_score[i.tag] += 1/self.emitter_batch_size
+                    bandit_score[i.tag] += 1
                     max_contrib = max(max_contrib, contrib)
 
             # give feedback to any stateful instances
@@ -306,8 +326,9 @@ class algorithm():
         #     for k in bandit_score:
         #         bandit_score[k] /= max_contrib
 
-        # average each type's score over its seats, so holding many seats is no advantage
-        for k, n in seats.items():
+        # score = share of the type's own drones that got into the archive, so neither
+        # the number of arms nor their size is an advantage
+        for k, n in made.items():
             if n > 0:
                 bandit_score[k] /= n
 

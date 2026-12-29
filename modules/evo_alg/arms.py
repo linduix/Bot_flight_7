@@ -2,7 +2,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from cmaes import SepCMA
 if TYPE_CHECKING:
-    from modules.evo_alg.mapElites import Archive
+    from modules.evo_alg.mapElites import Archive, ReplayBuffer
+    from modules.evo_alg.critic import Critic
 
 from modules.individual import Individual
 import numpy as np
@@ -243,6 +244,34 @@ class cma_improv(cma_fit):
         for i in individuals:
             g = np.concatenate([i.weights, i.biases])
             self.buffer.append((g, i.improv))
+
+class critic():
+    tag = 'critic'
+    stateful = True
+    kill = False    # set True to end the arm early. update() already drops it after 10 gens with no archive insert
+
+    def __init__(self, net: Critic, buffer: ReplayBuffer, archive: Archive, cells: list[tuple[int, int]], qty: int) -> None:
+        self.net    = net       # the one shared critic
+        self.buffer = buffer    # flight records to train on
+
+        # pick qty random drones from the free cells, and remember the cells so no other critic arm takes them
+        picks = np.random.default_rng().choice(len(cells), size=qty, replace=False)
+        self.cells  = [cells[k] for k in picks]
+        self.drones = [self._copy(archive.get(r, c)) for r, c in self.cells]
+
+    def _copy(self, d: Individual) -> Individual:
+        # own copy of the weights, so training never changes a drone that sits in the archive
+        return Individual(self.tag, d.weights.astype(np.float32), d.biases.astype(np.float32), None)
+
+    def ask(self, archive: Archive, qty) -> list[Individual]:
+        # the drones as they are now, no noise added
+        return [self._copy(d) for d in self.drones]
+
+    def tell(self, individuals: list[Individual], archive: Archive):
+        # TODO: write train(self, drones, buffer) in critic.py.
+        #   takes:   drones, a list of Individuals (flat NumPy weights and biases), and the replay buffer
+        #   returns: the same number of Individuals, same order, with trained weights and biases (NumPy again)
+        self.drones = self.net.train(self.drones, self.buffer)
 
 class stateless_wrapper(object):
     def __init__(self, func) -> None:
