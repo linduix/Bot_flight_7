@@ -4,7 +4,7 @@ hidden_activation = "leaky_relu"
 output_activation = "tanh"
 
 [trainer]
-population = 1500
+population = 750
 trials = 32
 still_trials = 8          # how many of the trials have a target that never moves
 noisy_trials = 8          # how many of the moving trials show the drone a jittery target
