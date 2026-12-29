@@ -143,13 +143,15 @@ def training_courses(length, n_still, n_noisy, noise, limit, dt, rng, S) -> tupl
     if n_still > 0:
         # spaced evenly over the trials, so the moving ones keep their spread of lengths
         still = (np.arange(n_still) * S) // n_still
-        # start distance from 2 m to 10 m (5 m at the first curriculum stage), in the
-        # direction the chain's first waypoint already had
-        start = np.linspace(2.0, min(10.0, 0.5 * length), n_still)
+        # start distance from 2 m up to the full curriculum length, in the direction the
+        # chain's first waypoint already had
+        start = np.linspace(2.0, length, n_still)
         first = chain[still, 0]
         chain[still] = (first / np.abs(first) * start)[:, None]
-        # score these with the shortest length, where closeness is strictest
-        lengths[still] = min(MIN_LENGTH, length)
+        # score each with its own start distance as the length, so closeness pays from the
+        # start and the crash limit (1.5x length) lies beyond it. never below the shortest
+        # course, which keeps the near ones strict
+        lengths[still] = np.maximum(start, min(MIN_LENGTH, length))
     seen = chain.copy()
     if n_noisy > 0:
         # spaced evenly over the moving trials, so they cover short and long courses
