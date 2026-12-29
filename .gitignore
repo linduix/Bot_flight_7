@@ -186,3 +186,4 @@ archive_heatmap.png
 data/MAP_Checkpoint.pkl
 data/MAP_Checkpoint_backup_*.pkl
 *.png
+data/critic.pt
