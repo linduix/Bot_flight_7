@@ -1,11 +1,12 @@
 import torch
 import torch.nn as nn
+import numpy as np
 import copy
 import os
 from modules.individual import Individual
 from typing import TYPE_CHECKING
 import tomllib
-from modules.simulation.sim1 import CRITIC_EXTRAS
+from modules.simulation.sim1 import CRITIC_EXTRAS, sim
 
 if TYPE_CHECKING:    # only the editor reads this, so mapElites and critic don't import each other in a circle
     from modules.evo_alg.mapElites import ReplayBuffer
@@ -158,12 +159,42 @@ def learn(critics: list[Critic], buffer: 'ReplayBuffer', pilots: list[Individual
                     s.lerp_(n, 0.005)
 
 
+def accuracy(critics: list[Critic], drones: list[Individual], settings, Mpool) -> tuple[float, float]:
+    """How good the critics' ratings are, against rewards that were really flown on courses they never learned from.
+    Each drone flies every course twice, the same until one moment. There one flight gets a small nudge on its action
+    and the other the opposite nudge, and both fly on until later rewards barely count. Returns:
+      actions:    how often the flight they rate higher really got more, 0 to 1. guessing gets 0.5
+      situations: correlation between their ratings and the real rewards. guessing gets 0"""
+    with open('config.toml', 'rb') as f:
+        trials = tomllib.load(f)['trainer']['trials']
+    rng    = np.random.default_rng()    # own generator, so checking doesn't change the training
+    size   = np.array([0.075, 0.075, 0.15, 0.15], dtype=np.float32)[:, None]    # like the middle explorer
+    drones = [drones[i] for i in rng.permutation(len(drones))[:24]]
+
+    jobs = []
+    for tick in (50, 150, 250, 350):    # the moments, each on its own courses. training only uses seeds 0-99
+        nudge = rng.standard_normal((len(drones), 4, trials), dtype=np.float32) * size
+        probe = (tick, np.concatenate([nudge, -nudge]), 800)
+        jobs.append((drones + drones, settings, int(rng.integers(100, 2**31)), False, False, 0.0, probe))
+    results = [stats['probe'] for _, stats in Mpool.starmap(sim, jobs, chunksize=1)]
+
+    # both flights of each pair side by side: (2, pairs)
+    inputs, real, flying = (np.concatenate([np.stack(np.split(r[k], 2), axis=1) for r in results]) for k in range(3))
+    inputs, real = (a.swapaxes(0, 1)[:, flying[:, 0]] for a in (inputs, real))
+    with torch.no_grad():
+        rating = torch.stack([c.net(torch.from_numpy(inputs)) for c in critics]).amin(dim=0)[..., 0].numpy()
+
+    actions    = ((rating[0] > rating[1]) == (real[0] > real[1])).mean()
+    situations = np.corrcoef(rating.mean(axis=0), real.mean(axis=0))[0, 1]
+    return float(actions), float(situations)
+
+
 def train(critics: list[Critic], drones: list[Individual], buffer: 'ReplayBuffer') -> list[Individual]:
     for d in drones:
         net = load_brain(d)
-        opt = torch.optim.Adam(net.parameters(), lr=2e-5, fused=True)
+        opt = torch.optim.Adam(net.parameters(), lr=3e-4, fused=True)
 
-        for _ in range(5):
+        for _ in range(250):
             # training step for drone
             state = torch.from_numpy(buffer.sample(256))[:, 0:STATE]
 

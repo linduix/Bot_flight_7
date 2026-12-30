@@ -51,7 +51,7 @@ if __name__=='__main__':
     # load save
     has_save = os.path.isfile(save_path)
     # to swap the algorithm, change this line and its import. it needs the same methods: propose, update,
-    # elites, rescore, reset, new_stage, state, load_state, live_view, log, show, and a gen counter.
+    # check, elites, rescore, reset, new_stage, state, load_state, live_view, log, show, and a gen counter.
     alg = algorithm(resolution=RESOLUTION)
     if has_save:
         data, settings, seed = load(save_path)
@@ -141,6 +141,11 @@ if __name__=='__main__':
                 print(format_gen_log(alg.gen, elapsed, t_prop, t_sim, t_upd,
                                      propose_log, sim_stats, update_log,
                                      settings, train_seed, eval_seed), flush=True)
+
+                # measure how accurate the critics are, just before the save below so it's kept
+                if alg.gen % 25 == 0:
+                    tc0 = time.perf_counter()
+                    print(f'{alg.check(settings, Mpool)} [{time.perf_counter() - tc0:.2f}s]', flush=True)
 
                 live.send(alg.live_view, {
                     'gen': int(alg.gen), 'gen_time': float(elapsed), 'length': float(settings['length']),

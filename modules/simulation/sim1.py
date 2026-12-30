@@ -264,7 +264,7 @@ def gen_target_chain(length, limit, dt, rng, S, base_S=16) -> np.ndarray:
 
 # individuals + sim settings -> simulation stats
 def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = False, log_per_tick: bool = False,
-        share: float = 0.0) -> tuple[list[Individual], dict]:
+        share: float = 0.0, probe=None) -> tuple[list[Individual], dict]:
     # get configuration
     drone_conf = get_drone_conf(config_path)
     N = len(individuals) # drones
@@ -325,6 +325,17 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
         # trajectory. one buffer serves both the distance and trajectory diagnostics.
         tick_rel             = np.zeros((N, S, T_alloc), dtype=np.complex64)
 
+    # PROBE (critic accuracy check): (tick, nudge (N, 4, S), ticks to fly after it). from that tick each flight's
+    # action is nudged for one row. stats_out['probe'] is then what the critic sees at that tick, the discounted
+    # reward from there on, and which flights were still going.
+    end = settings['limit']
+    if probe is not None:
+        probe_tick, probe_nudge, after = probe
+        end           = (probe_tick + after) * dt     # can be past the time limit
+        probe_inputs  = np.zeros((N, S, input_dim + CRITIC_EXTRAS + action_dim), dtype=np.float32)
+        probe_reward  = np.zeros((N, S))
+        probe_flying  = np.zeros((N, S), dtype=bool)
+
     # initialize targets
     rng = np.random.default_rng(seed)
     # get the target position every tick
@@ -333,6 +344,9 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     tick_pos  = tick_pos.astype(np.complex64)
     tick_seen = tick_seen.astype(np.complex64)
     lengths   = lengths.astype(np.float32)
+    if probe is not None:     # past the time limit the target stays at its last point
+        extra = ((0, 0), (0, probe_tick + after))
+        tick_pos, tick_seen = np.pad(tick_pos, extra, mode='edge'), np.pad(tick_seen, extra, mode='edge')
 
     # init brain
     Brain = brain(individuals)
@@ -444,7 +458,7 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     # hoisted loop constants
     arangeS    = np.arange(S)
     norm_const = np.array([1, 1, 2, 2], dtype=np.float32).reshape(1, 4, 1)
-    while time < settings['limit']:
+    while time < end:
         # alive mask: a drone is "alive" if at least one of its S seeds hasn't crashed.
         # fully-dead drones are skipped from physics + brain to save compute.
         alive_drones = ~crashed.all(axis=1)              # (N,) bool
@@ -570,6 +584,9 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
                 nudge = rec_rng.standard_normal(own_action.shape, dtype=np.float32) * nudge_size
             action_matrix[explorers] = np.clip(own_action + nudge, action_min, 1.0)
 
+        if probe is not None and probe_tick <= total_ticks < probe_tick + row_ticks:
+            action_matrix = np.clip(action_matrix + probe_nudge, np.array([[0], [0], [-1], [-1]], dtype=np.float32), 1.0)
+
         # everything below is judged on the smooth path, not on the one the drone saw
         target      = tick_pos[arangeS, ticks]
         delta_world = target - state_matrix[:, 0, :]
@@ -674,6 +691,14 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
         track_velo   += dt * track                          # ema-smoothed track quality (undiscounted)
         effort_velo  += dt * effort                         # ema-smoothed effort quality (undiscounted)
         scale_velo   += dt * prox                           # proximity scaling (undiscounted)
+
+        if probe is not None:
+            if total_ticks == probe_tick:
+                extras = np.stack([discount, ema_track, ema_effort, np.broadcast_to(lengths / 75, (N, S))], axis=1)
+                probe_inputs = np.concatenate([obs, extras, action_matrix], axis=1).transpose(0, 2, 1).astype(np.float32)
+                probe_flying = ~crashed
+            elif total_ticks > probe_tick:      # this tick's score is the reward for the action before it
+                probe_reward += discount_t ** (total_ticks - 1 - probe_tick) * dt * score * (~crashed | newly_crashed)
 
         # REPLAY BUFFER WRITES -------------------------------------------------------------
         # at this iteration (total_ticks): obs = s_t, action_matrix = a_t, dt*score = r_{t-1}.
@@ -802,6 +827,9 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
                  'S'          : S,
                  'buffer'     : buffer}
 
+    if probe is not None:
+        stats_out['probe'] = probe_inputs, probe_reward, probe_flying
+
     if log_per_tick:
         # trim to actual ticks executed (in case loop exited early via all-crashed break)
         stats_out['tick_fit']             = tick_fit        [:, :, :total_ticks]
@@ -829,14 +857,10 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     chunk_size = -(-pop // -(-pop // GROUP_SIZE))  # ceil divs
     chunks = [indivs[i:i + chunk_size] for i in range(0, pop, chunk_size)]
 
-    # explorers' flights are always recorded. the other drones' fill what is left of the limit, spread over
-    # all of them. no explorers = not a training flight, so nothing is recorded.
-    share  = 0.0
+    # explorers' flights are always recorded, and as many flights of all the other drones, spread over them:
+    # half and half, however many critic arms there are. no explorers = not a training flight, so nothing is recorded.
     n_expl = sum(any(ind.explore) for ind in indivs)
-    if n_expl and not full_buffer:
-        flights  = cfg['trainer']['trials'] * (settings['limit'] / .016 / cfg['critic']['row_ticks'])   # rows per drone
-        share    = max(0.0, tuples_per_gen - n_expl * flights) / max(1.0, (pop - n_expl) * flights)
-
+    share  = 0.0 if full_buffer else min(1.0, n_expl / max(1, pop - n_expl))
     args = [(chunk, settings, seed, full_buffer, False, share) for chunk in chunks]
     chunk_results = Mpool.starmap(sim, args)
 

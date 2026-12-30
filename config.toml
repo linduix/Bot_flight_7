@@ -13,7 +13,7 @@ target_noise = 0.03       # m, size of that jitter (standard deviation per axis,
 [critic]
 row_ticks = 10         # ticks an explorer keeps one nudge; one replay row covers this many
 discount = 0.995       # how much a reward is worth per tick of waiting
-tuples_per_gen = 100000   # most rows kept from one generation: all explorer flights, then random ones of the other drones
+tuples_per_gen = 100000   # most rows kept from one generation: half explorer flights, half flights of the other drones
 learn_steps = 3000     # learning steps per generation, shared evenly by the critic arms' drones
 buffer_cap = 5         # multiplier of tuples_per_gen; actual buffer size = buffer_cap * tuples_per_gen
 

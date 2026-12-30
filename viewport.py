@@ -211,10 +211,10 @@ def draw_arms(screen, x, y, stats):
     Gain per 100 counts every drone flown, the critic's explorers too."""
     arms, row, graph_h, gray = stats['arms'], 19, 96, (170, 170, 170)
     maker  = next((name for name, tags, _ in ARMS if stats.get('best_arm') in tags), '-')
-    effect = stats.get('critic_effect')          # missing until there are enough checks
+    right_action = stats.get('critic_accuracy', [None])[0]    # missing until the first check
     notes  = [('Best drone made by', maker),
               ('Critic arms now', f"{arms['critic']['made']} of {stats['critic_cap']}"),
-              ('Critic effectiveness, -1 to 1', '-' if effect is None else f'{effect:+.2f}')]
+              ('Critic accuracy, 50% = guessing', '-' if right_action is None else f'{right_action:.1%}')]
     run    = stats.get('arm_run', {'gains': {}})     # missing from older trainers
     gains  = tuple(tuple(map(sum, zip(*(run['gains'].get(tag, ()) for tag in tags)))) for _, tags, _ in ARMS)
     total  = sum(map(sum, gains))

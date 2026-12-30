@@ -6,14 +6,14 @@ from typing import cast
 import numpy as np
 import tomllib
 import os
-from modules.evo_alg.critic import Critic, learn, load_critics, save_critics
+from modules.evo_alg.critic import Critic, accuracy, learn, load_critics, save_critics
 from modules.simulation.sim1 import CRITIC_EXTRAS
 
 DROP_EVERY = 5     # generations between dropping the weakest arm
 PATIENCE   = 10    # generations a new arm is safe from that
 ARM_WINDOW = 100   # generations the live view's arm numbers cover
 RUN_POINTS = 200   # most points in the whole-run history
-CHECKS, MIN_CHECKS = 100, 20   # critic checks its effectiveness averages, and the fewest it needs
+ACCURACY_CHECKS = 4            # critic accuracy checks averaged for the viewport, one is too noisy
 
 
 class RunHistory:
@@ -207,7 +207,7 @@ class algorithm():
         # Bench rotation bandit design
         self.active: list[object] = []
         self.stateful = {'cma_improv', 'cma_fit', 'critic'}
-        # drones each arm makes per generation. critic: 1 main drone, its best version so far, 8 explorers
+        # drones each arm makes per generation. critic: 1 main drone, 9 explorers
         self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
         # an arm type gets no new arms once it holds this many drones. no entry = no limit
         self.arm_cap  = {'critic': 100}
@@ -216,7 +216,7 @@ class algorithm():
         # arms compete for seats: every DROP_EVERY gens the running arm with the lowest recent success rate is dropped.
         # patience: gens a new arm is safe, gens its success rate covers, and gens it may go without any success.
         # critic arms get longer, since only 1 of their drones can get in
-        self.patience = {'critic': 30}    # no entry = PATIENCE
+        self.patience = {'critic': 50}    # no entry = PATIENCE
         self.bench = {
             'cma_improv': arms.cma_improv,
             'cma_fit'   : arms.cma_fit,
@@ -231,7 +231,7 @@ class algorithm():
         # per gen, newest last: {arm type: (drones flown, drones that got in, fitness gained)}. display only.
         self.arm_history: list[dict[str, tuple]] = []
         self.run_history = RunHistory(1)      # gen 0 is the random bootstrap
-        self.critic_checks: list[int] = []    # newest last: 1 = training beat the arm's best version, -1 = lost to it
+        self.critic_accuracy: list[tuple[float, float]] = []    # newest last: (actions, situations), see accuracy()
 
     def propose(self, qty, Mpool=None) -> tuple[ list[Individual], dict ]:
         # initial bootsrap
@@ -315,9 +315,6 @@ class algorithm():
             # explorers only fly to fill the buffer: no archive
             if any(i.explore):
                 continue
-            if i.reference:
-                instance_indvs[i.instance].append(i)
-                continue
             if i.tag in made:
                 made[i.tag] += 1
             idx, idy = self.archive.coordinates(i)
@@ -358,9 +355,7 @@ class algorithm():
 
 
         for i, indvs in instance_indvs.items():
-            result = self.active[i].tell(indvs, self.archive)
-            if result is not None:      # only critic arms check themselves
-                self.critic_checks = (self.critic_checks + [result])[-CHECKS:]
+            self.active[i].tell(indvs, self.archive)
 
         # share of each stateful arm's drones that got in, one number per gen. every drone it flies counts
         for idx, n in instance_updates.items():
@@ -448,6 +443,15 @@ class algorithm():
         self.gen += 1
         return stats
 
+    def check(self, settings, Mpool) -> str:
+        # measure how accurate the critics are. changes nothing about the training. returns a line for the log
+        drones = self.elites()
+        if not drones:
+            return ''
+        self.critic_accuracy = (self.critic_accuracy + [accuracy(self.critics, drones, settings, Mpool)])[-ACCURACY_CHECKS:]
+        actions, situations  = self.critic_accuracy[-1]
+        return f'  critic:     better action picked {actions:.1%} (guessing 50%) | situations correlation {situations:.2f}'
+
     def elites(self, top=None) -> list[Individual]:
         # drones held in the archive, in grid order. top=n gives only the n fittest, worst first.
         drones = self.archive.indv[np.isfinite(self.archive.fit)]
@@ -480,7 +484,8 @@ class algorithm():
     def state(self) -> dict:
         # what a checkpoint keeps
         return {'archive': self.archive, 'gen': self.gen, 'arm_history': self.arm_history,
-                'run_history': vars(self.run_history), 'critic_checks': self.critic_checks}
+                'run_history': vars(self.run_history),
+                'critic_accuracy': self.critic_accuracy}
 
     def load_state(self, data: dict):
         # new checkpoints store only the archive + gen; old ones store the whole alg
@@ -491,7 +496,7 @@ class algorithm():
             d.weights, d.biases = d.weights.astype(np.float32), d.biases.astype(np.float32)
         self.gen         = data['gen']     if 'gen'     in data else data['alg'].gen
         self.arm_history = data.get('arm_history', [])     # missing from older checkpoints
-        self.critic_checks = data.get('critic_checks', [])
+        self.critic_accuracy = data.get('critic_accuracy', [])
         self.run_history = RunHistory(self.gen - len(self.arm_history))
         if 'run_history' in data:
             vars(self.run_history).update(data['run_history'])
@@ -518,8 +523,8 @@ class algorithm():
         top = self.elites(top=1)
         if top:
             stats['best_arm'] = top[0].tag
-        if len(self.critic_checks) >= MIN_CHECKS:
-            stats['critic_effect'] = float(np.mean(self.critic_checks))
+        if self.critic_accuracy:
+            stats['critic_accuracy'] = np.mean(self.critic_accuracy, axis=0).tolist()    # [actions, situations]
         return featured, coords, stats
 
     def log(self, propose_stats, update_stats) -> tuple[str, str]:
