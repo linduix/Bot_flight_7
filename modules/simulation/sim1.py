@@ -6,6 +6,10 @@ import tomllib
 import os
 
 
+# values a replay row adds to the drone's inputs, so the critic can see what changes the reward:
+# time since the last touch, running track score, running effort score, course length
+CRITIC_EXTRAS = 4
+
 # Drone constants
 config_path = 'config.toml'
 def get_drone_conf(path) -> 'dict':
@@ -277,13 +281,14 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     # EXPLORERS: drones with a nonzero `explore`. they pick a fresh action every tick, plus a nudge that is
     # redrawn every row_ticks and stays the same in between. each such stretch is one replay row (a = its first action):
     #   (s, a, discounted reward sum, s' at the end of the row, done, the drone's own un-nudged action at s')
+    # s and s' are the drone's inputs plus the CRITIC_EXTRAS.
     # done = 1 only when the drone crashed, which ends the row early. a row cut off by the time limit is dropped.
     explorers = np.flatnonzero([any(ind.explore) for ind in individuals])
     if explorers.size:
         nudge_size = np.array([individuals[i].explore for i in explorers], dtype=np.float32)[:, :, None]  # (E, 4, 1)
         nudge_rng  = np.random.default_rng()    # own generator, so nudges never change the courses or gusts
         action_min = np.array([0, 0, -1, -1], dtype=np.float32).reshape(1, 4, 1)
-        row_width  = 2 * input_dim + 2 * action_dim + 2
+        row_width  = 2 * (input_dim + CRITIC_EXTRAS) + 2 * action_dim + 2
         rows       = []
 
     # full_buffer (viewport): record (s, a, r, s', done) on every tick for every drone instead.
@@ -663,6 +668,8 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
         # REPLAY BUFFER WRITES -------------------------------------------------------------
         # at this iteration (total_ticks): obs = s_t, action_matrix = a_t, dt*score = r_{t-1}.
         if explorers.size:
+            extras = np.stack([discount, ema_track, ema_effort, np.broadcast_to(lengths / 75, (N, S))], axis=1)
+            seen   = np.concatenate([obs[explorers], extras[explorers]], axis=1)    # what the critic sees now
             if total_ticks > 0:
                 step        = (total_ticks - 1) % row_ticks      # which tick of the row this reward is for
                 row_reward += discount_t ** step * dt * score[explorers]
@@ -670,11 +677,11 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
                 # save a row when it is complete, or right away when the drone crashes
                 ended       = done | ((step == row_ticks - 1) & ~crashed[explorers])
                 if ended.any():
-                    row = np.concatenate([row_obs, row_action, row_reward[:, None], obs[explorers],
+                    row = np.concatenate([row_obs, row_action, row_reward[:, None], seen,
                                           done[:, None], own_action], axis=1)      # (E, row_width, S)
                     rows.append(row.transpose(0, 2, 1)[ended].astype(np.float32))
             if total_ticks % row_ticks == 0:
-                row_obs, row_action = obs[explorers], action_matrix[explorers]
+                row_obs, row_action = seen, action_matrix[explorers]
                 row_reward = np.zeros((explorers.size, S), dtype=np.float32)
         if full_buffer:
             # full-buffer mode: at iteration total_ticks, obs=s_t, action=a_t.

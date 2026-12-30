@@ -7,7 +7,8 @@ import numpy as np
 import tomllib
 import os
 import torch
-from modules.evo_alg.critic import Critic
+from modules.evo_alg.critic import Critic, INPUTS
+from modules.simulation.sim1 import CRITIC_EXTRAS
 
 ARM_WINDOW = 100   # generations the live view's arm numbers cover
 
@@ -163,7 +164,7 @@ class algorithm():
         layers = config['network']['layers']
         critic = config['critic']
         self.buffer = ReplayBuffer(cap   = int(critic['buffer_cap'] * critic['tuples_per_gen']),
-                                   width = 2 * layers[0] + 2 * layers[-1] + 2)
+                                   width = 2 * (layers[0] + CRITIC_EXTRAS) + 2 * layers[-1] + 2)
 
         if os.path.exists('data/critic.pt'):
             self.critic = Critic('data/critic.pt')
@@ -434,7 +435,7 @@ class algorithm():
         if self.buffer.size > 0:
             # the critic's average guess of the reward still to come
             with torch.no_grad():
-                stats['critic_guess'] = float(self.critic.net(torch.from_numpy(self.buffer.sample(256)[:, :31])).mean())
+                stats['critic_guess'] = float(self.critic.net(torch.from_numpy(self.buffer.sample(256)[:, :INPUTS])).mean())
         return featured, coords, stats
 
     def log(self, propose_stats, update_stats) -> tuple[str, str]:

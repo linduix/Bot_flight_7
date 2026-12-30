@@ -4,25 +4,38 @@ import copy
 from modules.individual import Individual
 from typing import TYPE_CHECKING
 import tomllib
+from modules.simulation.sim1 import CRITIC_EXTRAS
 
 if TYPE_CHECKING:    # only the editor reads this, so mapElites and critic don't import each other in a circle
     from modules.evo_alg.mapElites import ReplayBuffer
+
+STATE  = 27 + CRITIC_EXTRAS    # the drone's inputs plus the values only the critic sees
+INPUTS = STATE + 4             # and the action
+VERSION = 2                    # raise when the meaning of the inputs changes, so older critic files aren't used
+
+# typical spread of each input, measured on good drones. dividing by it puts them all on one scale:
+# acceleration (8.5) and spin (3.5) used to drown out the actions (0.3 to 0.6)
+SCALE = [0.6, 0.6, 0.6, 0.65, 0.12, 0.4, 0.7, 0.7, 0.45, 0.7, 0.7, 8.5, 0.65, 0.7, 0.3, 0.6, 0.7, 0.25, 0.55, 0.55,
+         0.5, 0.4, 3.5, 0.26, 0.26, 0.24, 0.24,     # the drone's 27 inputs
+         0.3, 0.3, 0.3, 0.3,                        # touch clock, track, effort, course length
+         0.27, 0.27, 0.6, 0.6]                      # actions
 
 class Net(nn.Module):
     def __init__(self):
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Linear(31, 256),
+            nn.Linear(INPUTS, 256),
             nn.ReLU(),
             nn.Linear(256, 256),
             nn.ReLU(),
             nn.Linear(256, 1),
         )
+        self.register_buffer('scale', torch.tensor(SCALE), persistent=False)
 
-    def forward(self, x): # Size 31
-        # input description: current state 0-26, current action 27-30
+    def forward(self, x): # Size 35
+        # input description: current state 0-30 (drone inputs 0-26, extras 27-30), current action 31-34
         # outputs: expected reward for episode | shape 256, 1
-        return self.layers(x)
+        return self.layers(x / self.scale)
 
 class _drone_net(nn.Module):
     def __init__(self):
@@ -55,8 +68,11 @@ class Critic():
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=1e-3)
         if path:
             data = torch.load(path)
-            self.net.load_state_dict(data['net'])
-            self.optimizer.load_state_dict(data['opt'])
+            if data.get('version') == VERSION:
+                self.net.load_state_dict(data['net'])
+                self.optimizer.load_state_dict(data['opt'])
+            else:
+                print(f'{path} was made for older critic inputs: starting with a new critic', flush=True)
 
         self.slow: Net = copy.deepcopy(self.net)
 
@@ -64,21 +80,22 @@ class Critic():
         torch.save({
             "net": self.net.state_dict(),
             "opt": self.optimizer.state_dict(),
+            "version": VERSION,
         }, path)
 
     def learn(self, buffer):
-        # buffer shape: n rows, 64 columns
-        # buffer description: current state 0-26, current action 27-30, reward 31, next state 32-58, crashed 59,
-        #                     the drone's own next action 60-63 (before any nudge)
-        inputs = buffer[:, 0:31]
-        reward = buffer[:, 31:32]
-        nextState = buffer[:, 32:59]
-        crashed = buffer[:, 59:60]
-        nextAction = buffer[:, 60:64]
+        # buffer shape: n rows, 72 columns
+        # buffer description: current state 0-30, current action 31-34, reward 35, next state 36-66, crashed 67,
+        #                     the drone's own next action 68-71 (before any nudge)
+        inputs = buffer[:, 0:35]
+        reward = buffer[:, 35:36]
+        nextState = buffer[:, 36:67]
+        crashed = buffer[:, 67:68]
+        nextAction = buffer[:, 68:72]
 
         # no_grad: y is a fixed answer to aim at, so nothing in here gets trained
         with torch.no_grad():
-            nextInputs = torch.cat([nextState, nextAction], dim=1) # join columns: n rows, 31 columns
+            nextInputs = torch.cat([nextState, nextAction], dim=1) # join columns: n rows, 35 columns
             y = reward + self.slow.forward(nextInputs) * self.mu * (1-crashed)
 
         predictions = self.net.forward(inputs)
@@ -126,10 +143,10 @@ class Critic():
                 # training step for drone
                 sample = torch.from_numpy(buffer.sample(256))
 
-                obs = sample[:, 0:27]
+                state = sample[:, 0:STATE]
 
-                actions = net.forward(obs)
-                scores = self.net.forward(torch.cat([obs, actions], dim=1))
+                actions = net.forward(state[:, 0:27])    # the drone doesn't see the extras
+                scores = self.net.forward(torch.cat([state, actions], dim=1))
                 # optimizer minimizes loss, so loss will be the mean score for the actions but negative
                 # which should make optimizer maximise rewards
                 loss = -scores.mean()
