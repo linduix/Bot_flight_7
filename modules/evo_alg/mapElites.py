@@ -212,9 +212,11 @@ class algorithm():
         self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
         # an arm type gets no new arms once it holds this many drones. no entry = no limit
         self.arm_cap  = {'critic': 100}
+        # an arm type always gets at least this many drones, before the bandit picks. no entry = none
+        self.arm_floor = {'critic': 10}
         # arms compete for seats: every DROP_EVERY gens the running arm with the lowest recent success rate is dropped.
         # patience: gens a new arm is safe, gens its success rate covers, and gens it may go without any success.
-        # critic arms get longer, since only 1 of their drones counts
+        # critic arms get longer, since only 1 of their drones can get in
         self.patience = {'critic': 30}    # no entry = PATIENCE
         self.bench = {
             'cma_improv': arms.cma_improv,
@@ -248,9 +250,18 @@ class algorithm():
             held[inst.tag] += self.arm_size[inst.tag]
             self.bandit.hold(inst.tag)
 
-        # pull arms until the drones add up to the population. the last arm can go slightly over.
-        while sum(held.values()) < qty:
-            pull = self.bandit.pull(1, skip=self.unavailable(held))[0]
+        # first fill the floors, then pull arms until the drones add up to the population.
+        # the last arm can go slightly over.
+        while True:
+            skip  = self.unavailable(held)
+            short = [k for k, floor in self.arm_floor.items() if held[k] < floor and k not in skip]
+            if short:
+                pull = short[0]
+                self.bandit.hold(pull)      # counts as pulled
+            elif sum(held.values()) < qty:
+                pull = self.bandit.pull(1, skip=skip)[0]
+            else:
+                break
             if pull in self.stateful:
                 instance = self.bench[pull]()
             else:
@@ -288,7 +299,8 @@ class algorithm():
 
         bandit_score = {k: 0.0 for k in self.bench.keys()}
         seats        = {k: 0   for k in self.bench.keys()}   # active instances per type this gen
-        made         = {k: 0   for k in self.bench.keys()}   # drones per type this gen
+        made         = {k: 0   for k in self.bench.keys()}   # drones per type this gen that could get in
+        flown        = {k: 0   for k in self.bench.keys()}   # all drones per type this gen
         for inst in self.active:
             seats[inst.tag] += 1
         self.archive.curi_decay = 0.1 ** (8/self.batch_size) # curiosity decay factor
@@ -299,7 +311,9 @@ class algorithm():
         gained = {k: 0.0 for k in self.bench.keys()}   # fitness added over the drones replaced, per type
         max_contrib = 0.0  # biggest single-individual contribution this batch
         for i in individuals:
-            # explorers only fly to fill the buffer: no archive, no bandit
+            if i.tag in flown:
+                flown[i.tag] += 1
+            # explorers only fly to fill the buffer: no archive
             if any(i.explore):
                 continue
             if i.reference:
@@ -349,15 +363,17 @@ class algorithm():
             if result is not None:      # only critic arms check themselves
                 self.critic_checks = (self.critic_checks + [result])[-CHECKS:]
 
-        # share of each stateful arm's drones that got in, one number per gen
-        for idx, indvs in instance_indvs.items():
-            n = sum(not i.reference for i in indvs)
-            self.active[idx].success = getattr(self.active[idx], 'success', []) + [instance_updates[idx] / max(n, 1)]
+        # share of each stateful arm's drones that got in, one number per gen. every drone it flies counts
+        for idx, n in instance_updates.items():
+            arm = self.active[idx]
+            arm.success = getattr(arm, 'success', []) + [n / self.arm_size[arm.tag]]
 
-        # every DROP_EVERY gens the weakest arm that has had its safe time gives up its seat
+        # every DROP_EVERY gens the weakest arm that has had its safe time gives up its seat.
+        # types at their floor are left out: they would get the seat right back
         weakest = None
         if self.gen % DROP_EVERY == 0:
-            old_enough = [a for a in self.active if a.stateful and len(a.success) >= self.patience.get(a.tag, PATIENCE)]
+            old_enough = [a for a in self.active if a.stateful and len(a.success) >= self.patience.get(a.tag, PATIENCE)
+                          and seats[a.tag] * self.arm_size[a.tag] > self.arm_floor.get(a.tag, 0)]
             weakest = min(old_enough, key=lambda a: np.mean(a.success[-self.patience.get(a.tag, PATIENCE):]), default=None)
 
         # kill stateful emitters that converged (should_stop), are the weakest, or have gone
@@ -402,9 +418,9 @@ class algorithm():
             self.arm_history = self.arm_history[-ARM_WINDOW:]
             self.run_history.add(gained)
 
-        # score = share of the type's own drones that got into the archive, so neither
+        # score = share of all the drones the type flew that got into the archive, so neither
         # the number of arms nor their size is an advantage
-        for k, n in made.items():
+        for k, n in flown.items():
             if n > 0:
                 bandit_score[k] /= n
         self.arm_stats = {k: {'made': n, 'success': bandit_score[k] if n > 0 else None} for k, n in made.items()}

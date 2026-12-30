@@ -208,7 +208,7 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
 
 def draw_arms(screen, x, y, stats):
     """Each arm's share of all fitness gained, over the run, and a row of numbers per arm.
-    The critic's gain per 100 counts only its main drones: its explorers can't enter the archive."""
+    Gain per 100 counts every drone flown, the critic's explorers too."""
     arms, row, graph_h, gray = stats['arms'], 19, 96, (170, 170, 170)
     maker  = next((name for name, tags, _ in ARMS if stats.get('best_arm') in tags), '-')
     effect = stats.get('critic_effect')          # missing until there are enough checks
@@ -232,11 +232,12 @@ def draw_arms(screen, x, y, stats):
         hud.write(screen, text, end, top, 11, color=gray, align=1)
     for k, ((name, tags, color), gained) in enumerate(zip(ARMS, gains), 1):
         mine  = [arms[tag] for tag in tags]
-        flown = sum(arm.get('flown', 0) for arm in mine)
+        # 'flown' has only the critic's main drones: scale it by how many fly per main one. unknown while none fly
+        flown = sum(arm.get('flown', 0) * (arm['all_made'] / max(arm['made'], 1) if 'all_made' in arm else 1) for arm in mine)
         screen.blit(hud.box(10, 10, color, 3), (left, top + row * k - 5))
         hud.write(screen, name, left + 15, top + row * k, 12)
         values = (sum(arm.get('all_made', arm['made']) for arm in mine),
-                  f"{100 * sum(arm['gain'] for arm in mine) / flown:.2f}" if flown else '-',
+                  f"{100 * sum(arm['gain'] for arm in mine) / flown:.3f}" if flown else '-',
                   f'{sum(gained) / total:.0%}' if total else '-')
         for value, end in zip(values, ends):
             hud.write(screen, f'{value}', end, top + row * k, 12, bold=True, align=1)
