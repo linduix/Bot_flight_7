@@ -61,8 +61,8 @@ def gaussian(archive: Archive, qty) -> list[Individual]:
     for i, j in zip(row, col):
         indv: Individual = archive.get(i, j)
         # mutate weights
-        weights = indv.weights + rng.standard_normal(size=indv.weights.size) * std
-        biases  = indv.biases  + rng.standard_normal(size=indv.biases.size ) * std
+        weights = indv.weights + rng.standard_normal(size=indv.weights.size, dtype=np.float32) * std
+        biases  = indv.biases  + rng.standard_normal(size=indv.biases.size , dtype=np.float32) * std
         # make child
         child   = Individual('gaussian', weights=weights, biases=biases, parent_idx=(i, j))
         children.append(child)
@@ -112,8 +112,8 @@ def iso(archive: Archive, qty) -> list[Individual]:
         noise_strength = 0.01
         lerp_strength = 0.2
         t = rng.standard_normal()
-        w_noise = rng.standard_normal(size=pa.weights.size) * noise_strength
-        b_noise = rng.standard_normal(size=pa.biases.size ) * noise_strength
+        w_noise = rng.standard_normal(size=pa.weights.size, dtype=np.float32) * noise_strength
+        b_noise = rng.standard_normal(size=pa.biases.size , dtype=np.float32) * noise_strength
 
         # comence lerping
         child_w = pa.weights + w_noise + (pb.weights - pa.weights) * t * lerp_strength

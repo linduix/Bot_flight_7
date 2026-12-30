@@ -10,6 +10,9 @@ from modules.simulation.sim1 import CRITIC_EXTRAS
 if TYPE_CHECKING:    # only the editor reads this, so mapElites and critic don't import each other in a circle
     from modules.evo_alg.mapElites import ReplayBuffer
 
+# the networks are so small that splitting the math over threads costs more than it saves
+torch.set_num_threads(1)
+
 STATE  = 27 + CRITIC_EXTRAS    # the drone's inputs plus the values only the critic sees
 INPUTS = STATE + 4             # and the action
 VERSION = 3                    # raise when the inputs or the file layout change, so older critic files aren't used
@@ -86,7 +89,7 @@ class Critic():
     def __init__(self) -> None:
         self.net = Net()
         self.slow: Net = copy.deepcopy(self.net)
-        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=1e-3)
+        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=1e-3, fused=True)
 
     def state(self) -> dict:
         return {'net': self.net.state_dict(), 'slow': self.slow.state_dict(), 'opt': self.optimizer.state_dict()}
@@ -95,6 +98,8 @@ class Critic():
         self.net.load_state_dict(data['net'])
         self.slow.load_state_dict(data['slow'])
         self.optimizer.load_state_dict(data['opt'])
+        for group in self.optimizer.param_groups:    # files saved before fused was used would turn it off
+            group['fused'], group['foreach'] = True, False
 
 
 def save_critics(path, critics: list[Critic]):
@@ -156,7 +161,7 @@ def learn(critics: list[Critic], buffer: 'ReplayBuffer', pilots: list[Individual
 def train(critics: list[Critic], drones: list[Individual], buffer: 'ReplayBuffer') -> list[Individual]:
     for d in drones:
         net = load_brain(d)
-        opt = torch.optim.Adam(net.parameters(), lr=2e-5)
+        opt = torch.optim.Adam(net.parameters(), lr=2e-5, fused=True)
 
         for _ in range(5):
             # training step for drone

@@ -3,12 +3,14 @@ from modules.batch_brain import brain
 from multiprocessing.pool import Pool
 import numpy as np
 import tomllib
-import os
 
 
 # values a replay row adds to the drone's inputs, so the critic can see what changes the reward:
 # time since the last touch, running track score, running effort score, course length
 CRITIC_EXTRAS = 4
+
+# most drones one worker simulates together
+GROUP_SIZE = 100
 
 # Drone constants
 config_path = 'config.toml'
@@ -42,7 +44,8 @@ def approach_speed(dist, los_u, drone_conf):
     # 180 deg flip, starting and ending without spin: one thruster full, then the other.
     # the last term is the throttle ramp's cost, fitted to the simulated flip (0.32 s for the current body)
     max_spin = drone_conf['th_force'] * drone_conf['th_offset'] / drone_conf['I']
-    t_flip   = 2 * np.sqrt(np.pi / max_spin) + 0.35 / drone_conf['th_actuation_rate']
+    # float(): a NumPy scalar here would turn every score value after it into 64-bit
+    t_flip   = 2 * float(np.sqrt(np.pi / max_spin)) + 0.35 / drone_conf['th_actuation_rate']
     # 0.95: small margin. falls smoothly to 0 at the target, so it needs no extra taper
     return 0.95 * (np.sqrt((brake * t_flip) ** 2 + 2 * brake * dist) - brake * t_flip)
 
@@ -72,7 +75,7 @@ def physics_update(dt, state: np.ndarray, actions: np.ndarray, drone_conf: dict)
     # GIMBAL — target-command. tanh [-1, 1] -> target angle [-max_angle, +max_angle].
     # actuator slews toward target at rotation_speed.
     rotation_speed = float(np.deg2rad(drone_conf['th_rotation_speed']))
-    max_angle      = np.deg2rad(drone_conf['th_max_angle'])
+    max_angle      = float(np.deg2rad(drone_conf['th_max_angle']))
     max_delta_rot  = rotation_speed * dt
     t1_ang_target  = rot1 * max_angle
     t2_ang_target  = rot2 * max_angle
@@ -329,6 +332,7 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     tick_pos, tick_seen, lengths = training_courses(settings['length'], n_still, n_noisy, noise, settings['limit'], dt, rng, S)
     tick_pos  = tick_pos.astype(np.complex64)
     tick_seen = tick_seen.astype(np.complex64)
+    lengths   = lengths.astype(np.float32)
 
     # init brain
     Brain = brain(individuals)
@@ -383,7 +387,7 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     # ticks_since_touch, halving every 1/5 of the episode. applied to the PROXIMITY
     # component only: waiting near the target without touching it loses its closeness,
     # which kills the pre-touch hover-near-target farm.
-    ticks_since_touch = np.zeros((N, S), dtype=np.int64)
+    ticks_since_touch = np.zeros((N, S), dtype=np.float32)   # float32, not int: touch_gamma ** int gives 64-bit
     halflife_ticks    = max(1.0, np.ceil(settings['limit'] / dt) / 5.0)
     touch_gamma       = float(0.5 ** (1.0 / halflife_ticks))
 
@@ -766,7 +770,7 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     # diagnostic plots and trend metrics read uncontaminated.
     per_seed_mean = fitness.mean(axis=1)                 # raw per-drone mean (N,)
     per_seed_std  = fitness.std (axis=1)                 # raw per-drone std  (N,)
-    per_drone_fit = per_seed_mean - per_seed_std / np.sqrt(S)
+    per_drone_fit = per_seed_mean - per_seed_std / S ** 0.5
 
     # tiny parsimony pressure: penalize mean-squared genome weight magnitude so that,
     # all else equal, smaller/simpler weight vectors win out (smoother, less overfit
@@ -815,20 +819,14 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     return individuals, stats_out
 
 def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, full_buffer: bool = False) -> tuple[list[Individual], dict]:
-    # get ocpu count
-    cpus = os.cpu_count()
-    cpus = 0 if cpus is None else cpus
-    if cpus == 0:
-        raise RuntimeError('os.cpu_count() returned None')
-
     # most replay rows to keep from this call
     with open(config_path, 'rb') as f:
         cfg = tomllib.load(f)
     tuples_per_gen = cfg['critic']['tuples_per_gen']
     pop            = len(indivs)
 
-    # one group per core
-    chunk_size = -(-pop // cpus)  # ceil div
+    # even groups of at most GROUP_SIZE drones
+    chunk_size = -(-pop // -(-pop // GROUP_SIZE))  # ceil divs
     chunks = [indivs[i:i + chunk_size] for i in range(0, pop, chunk_size)]
 
     # explorers' flights are always recorded. the other drones' fill what is left of the limit, spread over

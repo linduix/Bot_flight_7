@@ -487,6 +487,8 @@ class algorithm():
         res = self.archive.res
         self.archive     = data['archive'] if 'archive' in data else data['alg'].archive
         self.archive.res = res
+        for d in self.archive.pop():       # older checkpoints hold some 64-bit drones
+            d.weights, d.biases = d.weights.astype(np.float32), d.biases.astype(np.float32)
         self.gen         = data['gen']     if 'gen'     in data else data['alg'].gen
         self.arm_history = data.get('arm_history', [])     # missing from older checkpoints
         self.critic_checks = data.get('critic_checks', [])
