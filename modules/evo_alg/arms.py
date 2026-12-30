@@ -250,28 +250,27 @@ class critic():
     stateful = True
     kill = False    # set True to end the arm early. update() already drops it after 10 gens with no archive insert
 
-    def __init__(self, net: Critic, buffer: ReplayBuffer, archive: Archive, cells: list[tuple[int, int]], qty: int) -> None:
+    def __init__(self, net: Critic, buffer: ReplayBuffer, archive: Archive, cells: list[tuple[int, int]]) -> None:
         self.net    = net       # the one shared critic
         self.buffer = buffer    # flight records to train on
 
-        # pick qty random drones from the free cells, and remember the cells so no other critic arm takes them
-        picks = np.random.default_rng().choice(len(cells), size=qty, replace=False)
-        self.cells  = [cells[k] for k in picks]
-        self.drones = [self._copy(archive.get(r, c)) for r, c in self.cells]
+        # pick a random drone from the free cells, and remember the cell so no other critic arm takes it
+        self.cell = cells[np.random.default_rng().integers(len(cells))]
+        self.main = self._copy(archive.get(*self.cell))
 
-    def _copy(self, d: Individual) -> Individual:
+    def _copy(self, d: Individual, explore=(0.0, 0.0, 0.0, 0.0)) -> Individual:
         # own copy of the weights, so training never changes a drone that sits in the archive
-        return Individual(self.tag, d.weights.astype(np.float32), d.biases.astype(np.float32), None)
+        return Individual(self.tag, d.weights.astype(np.float32), d.biases.astype(np.float32), None, explore=explore)
 
     def ask(self, archive: Archive, qty) -> list[Individual]:
-        # the drones as they are now, no noise added
-        return [self._copy(d) for d in self.drones]
+        # the main drone, plus copies of it that fly with nudged actions to give the critic something to learn from.
+        # nudges are 5 to 10% of each action's range: thrust spans 1 (0 to 1), gimbal rate spans 2 (-1 to 1)
+        sizes = np.linspace(0.05, 0.10, qty - 1)
+        return [self._copy(self.main)] + [self._copy(self.main, (s, s, 2*s, 2*s)) for s in sizes.tolist()]
 
     def tell(self, individuals: list[Individual], archive: Archive):
-        # TODO: write train(self, drones, buffer) in critic.py.
-        #   takes:   drones, a list of Individuals (flat NumPy weights and biases), and the replay buffer
-        #   returns: the same number of Individuals, same order, with trained weights and biases (NumPy again)
-        self.drones = self.net.train(self.drones, self.buffer)
+        # the next ask() makes fresh explorers from the improved drone
+        self.main = self.net.train([self.main], self.buffer)[0]
 
 class stateless_wrapper(object):
     def __init__(self, func) -> None:

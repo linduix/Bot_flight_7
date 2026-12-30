@@ -11,7 +11,9 @@ noisy_trials = 8          # how many of the moving trials show the drone a jitte
 target_noise = 0.03       # m, size of that jitter (standard deviation per axis, new every tick)
 
 [critic]
-tuples_per_gen = 100000
+row_ticks = 10         # ticks an explorer keeps one nudge; one replay row covers this many
+discount = 0.99        # how much a reward is worth per tick of waiting
+tuples_per_gen = 100000   # most rows kept from one generation
 buffer_cap = 5         # multiplier of tuples_per_gen; actual buffer size = buffer_cap * tuples_per_gen
 
 [drone]

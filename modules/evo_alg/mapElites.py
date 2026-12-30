@@ -7,7 +7,6 @@ import numpy as np
 import tomllib
 import os
 import torch
-from modules.batch_brain import brain
 from modules.evo_alg.critic import Critic
 
 ARM_WINDOW = 100   # generations the live view's arm numbers cover
@@ -126,7 +125,7 @@ class Archive():
         return cast(list[Individual], indv)
 
 class ReplayBuffer():
-    """Rolling store of the newest `cap` flight records, one per row: (s, a, r, s', done)."""
+    """Rolling store of the newest `cap` flight records, one per row: (s, a, r, s', done, next a)."""
     def __init__(self, cap: int, width: int) -> None:
         self.data = np.empty((cap, width), dtype=np.float32) # takes up no real memory until rows are written
         self.cap  = cap
@@ -164,7 +163,7 @@ class algorithm():
         layers = config['network']['layers']
         critic = config['critic']
         self.buffer = ReplayBuffer(cap   = int(critic['buffer_cap'] * critic['tuples_per_gen']),
-                                   width = 2 * layers[0] + layers[-1] + 2)
+                                   width = 2 * layers[0] + 2 * layers[-1] + 2)
 
         if os.path.exists('data/critic.pt'):
             self.critic = Critic('data/critic.pt')
@@ -174,7 +173,7 @@ class algorithm():
         # Bench rotation bandit design
         self.active: list[object] = []
         self.stateful = {'cma_improv', 'cma_fit', 'critic'}
-        # drones each arm makes per generation
+        # drones each arm makes per generation. critic: 1 main drone + 9 explorers
         self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
         # an arm type gets no new arms once it holds this many drones. no entry = no limit
         self.arm_cap  = {'critic': 100}
@@ -184,7 +183,7 @@ class algorithm():
             'random'    : arms.random,
             'gaussian'  : arms.gaussian,
             'iso'       : arms.iso,
-            'critic'    : lambda: arms.critic(self.critic, self.buffer, self.archive, self.free_cells(), self.arm_size['critic']),
+            'critic'    : lambda: arms.critic(self.critic, self.buffer, self.archive, self.free_cells()),
         }
 
         self.bandit = MAB(list(self.bench.keys()))
@@ -230,15 +229,15 @@ class algorithm():
         return proposition, {'active': len(self.active), **counts}
 
     def unavailable(self, held: dict[str, int]) -> set[str]:
-        # arms the bandit can't pull now: at their cap, or a critic arm without enough free cells to pick from
+        # arms the bandit can't pull now: at their cap, or a critic arm without a free cell to pick from
         out = {k for k, cap in self.arm_cap.items() if held.get(k, 0) >= cap}
-        if 'critic' in self.bench and len(self.free_cells()) < self.arm_size['critic']:
+        if 'critic' in self.bench and not self.free_cells():
             out.add('critic')
         return out
 
     def free_cells(self) -> list[tuple[int, int]]:
-        # filled archive cells that no live critic arm picked its drones from
-        taken  = {cell for inst in self.active if inst.tag == 'critic' for cell in inst.cells}
+        # filled archive cells that no live critic arm picked its drone from
+        taken  = {inst.cell for inst in self.active if inst.tag == 'critic'}
         filled = np.argwhere(np.isfinite(self.archive.fit)).tolist()
         return [(r, c) for r, c in filled if (r, c) not in taken]
 
@@ -258,6 +257,9 @@ class algorithm():
         gained = {k: 0.0 for k in self.bench.keys()}   # fitness added over the drones replaced, per type
         max_contrib = 0.0  # biggest single-individual contribution this batch
         for i in individuals:
+            # explorers only fly to fill the buffer: no archive, no bandit
+            if any(i.explore):
+                continue
             if i.tag in made:
                 made[i.tag] += 1
             idx, idy = self.archive.coordinates(i)
@@ -361,13 +363,11 @@ class algorithm():
         stats['coverage']     = int(occupied.sum()) / (self.archive.res * self.archive.res)
         stats['archive_best'] = float(self.archive.fit[occupied].max()) if occupied.any() else None
 
-        # train the critic on past flights, with the best drone as the pilot
-        best = self.elites(top=1)
-        if best:
-            pilot = brain(best)
+        # train the critic on the explorers' past flights
+        if self.buffer.size > 0:
             for _ in range(200):
                 batch = torch.from_numpy(self.buffer.sample(256))
-                self.critic.learn(batch, pilot)
+                self.critic.learn(batch)
             os.makedirs('data', exist_ok=True)
             self.critic.save('data/critic.pt')
 
@@ -426,7 +426,8 @@ class algorithm():
             flown, got_in, gain = (sum(gen.get(k, (0, 0, 0.0))[i] for gen in self.arm_history) for i in range(3))
             arm_stats[k] = {**last, 'flown': flown, 'got_in': got_in, 'gain': gain}
         stats = {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
-                 'arms': arm_stats, 'arm_gens': len(self.arm_history), 'critic_cap': self.arm_cap['critic']}
+                 'arms': arm_stats, 'arm_gens': len(self.arm_history),
+                 'critic_cap': self.arm_cap['critic'] // self.arm_size['critic']}   # in arms, one main drone each
         top = self.elites(top=1)
         if top:
             stats['best_arm'] = top[0].tag

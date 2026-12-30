@@ -256,7 +256,7 @@ def gen_target_chain(length, limit, dt, rng, S, base_S=16) -> np.ndarray:
 
 
 # individuals + sim settings -> simulation stats
-def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int = 0, log_per_tick: bool = False) -> tuple[list[Individual], dict]:
+def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = False, log_per_tick: bool = False) -> tuple[list[Individual], dict]:
     # get configuration
     drone_conf = get_drone_conf(config_path)
     N = len(individuals) # drones
@@ -268,26 +268,28 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         noise      = _cfg['trainer']['target_noise']   # m, size of that jitter
         input_dim  = _cfg['network']['layers'][0]   # network observation width
         action_dim = _cfg['network']['layers'][-1]  # network action width
+        row_ticks  = _cfg['critic']['row_ticks']    # ticks an explorer keeps one nudge
+        discount_t = _cfg['critic']['discount']     # reward discount per tick
     dt = .016
 
-    # replay buffer preallocation. tuple = (s, a, r, s', done). last tick excluded from
-    # sampling so s' is always valid. ticks_per_drone draws per (drone, seed) episode.
-    # ticks_per_drone < 0 (sentinel) -> record every tick (full-buffer mode).
-    # done = 1 only when a_t made the drone crash (s' is the crash state). reaching the
-    # time limit is not a crash, so those tuples keep done = 0.
-    tuple_width = 2 * input_dim + action_dim + 2
     T_max = int(np.ceil(settings['limit'] / dt))
-    full_buffer = ticks_per_drone < 0
-    if full_buffer:
-        t_idx  = None
-        buffer = np.zeros((N, S, T_max - 1, tuple_width), dtype=np.float32)
-    elif ticks_per_drone > 0:
-        t_idx = np.random.randint(0, T_max - 1, size=(N, S, ticks_per_drone))   # [0, T_max-1)
-        # +1 slot: random ticks almost never hit the crash, so it gets a slot of its own.
-        buffer = np.zeros((N, S, ticks_per_drone + 1, tuple_width), dtype=np.float32)
-    else:
-        t_idx  = None
-        buffer = None
+
+    # EXPLORERS: drones with a nonzero `explore`. they pick a fresh action every tick, plus a nudge that is
+    # redrawn every row_ticks and stays the same in between. each such stretch is one replay row (a = its first action):
+    #   (s, a, discounted reward sum, s' at the end of the row, done, the drone's own un-nudged action at s')
+    # done = 1 only when the drone crashed, which ends the row early. a row cut off by the time limit is dropped.
+    explorers = np.flatnonzero([any(ind.explore) for ind in individuals])
+    if explorers.size:
+        nudge_size = np.array([individuals[i].explore for i in explorers], dtype=np.float32)[:, :, None]  # (E, 4, 1)
+        nudge_rng  = np.random.default_rng()    # own generator, so nudges never change the courses or gusts
+        action_min = np.array([0, 0, -1, -1], dtype=np.float32).reshape(1, 4, 1)
+        row_width  = 2 * input_dim + 2 * action_dim + 2
+        rows       = []
+
+    # full_buffer (viewport): record (s, a, r, s', done) on every tick for every drone instead.
+    # last tick excluded so s' is always valid.
+    tuple_width = 2 * input_dim + action_dim + 2
+    buffer = np.zeros((N, S, T_max - 1, tuple_width), dtype=np.float32) if full_buffer else None
     weight_penalty_coef = 1e-5   # tiny L2 penalty on genome weights, nudges toward simpler controllers
 
     # per-tick logging buffers (diagnostic only). when enabled, each tick's
@@ -363,7 +365,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     crash_dist = 1.5 * lengths  # (S,) crash threshold: 1.5x the trial's chain length away from target
     # first-crash tick per (drone, seed). T_max sentinel = never crashed. used to drop
     # post-crash tuples from the replay buffer while keeping pre-crash ones.
-    crash_tick = np.full((N, S), T_max, dtype=np.int32) if (ticks_per_drone > 0 or full_buffer) else None
+    crash_tick = np.full((N, S), T_max, dtype=np.int32) if full_buffer else None
 
     # TIME PRESSURE: ticks since the drone was last INSIDE the target (resets to 0 on
     # every touch, instantaneous — not the latched `toggle`). discount = touch_gamma **
@@ -384,7 +386,6 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     sum_acti     = np.zeros((N, 4, S), dtype=np.float32)
     mean_gimb    = np.zeros(N,         dtype=np.float32)
     total_ticks  = 0
-    last_obs, last_action = None, None   # previous tick's s, a, for the crash tuple
 
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']
     eps   = 1e-8
@@ -547,6 +548,13 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         else:
             action_matrix = Brain.forward(obs, alive=alive_drones, prev_actions=action_matrix)
 
+        # explorers fly their own fresh action plus a nudge that stays the same for the whole row
+        if explorers.size:
+            own_action = action_matrix[explorers]       # copy, (E, 4, S)
+            if total_ticks % row_ticks == 0:
+                nudge = nudge_rng.standard_normal(own_action.shape, dtype=np.float32) * nudge_size
+            action_matrix[explorers] = np.clip(own_action + nudge, action_min, 1.0)
+
         # everything below is judged on the smooth path, not on the one the drone saw
         target      = tick_pos[arangeS, ticks]
         delta_world = target - state_matrix[:, 0, :]
@@ -567,11 +575,10 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         # crash detection (latched): drone has flown more than crash_dist away from target.
         # zero crash tolerance: any (drone, seed) pair that ever crashes gets its FULL
         # episode total zeroed at the end of the sim — not just post-crash ticks.
-        prev_crashed = crashed.copy() if crash_tick is not None else None
-        crashed |= dist > crash_dist
+        newly_crashed = (dist > crash_dist) & ~crashed
+        crashed |= newly_crashed
         # latch the iteration of each pair's first crash for buffer post-filtering.
         if crash_tick is not None:
-            newly_crashed = crashed & ~prev_crashed
             crash_tick = np.where(newly_crashed, total_ticks, crash_tick)
 
         # FITNESS CALULATIONS --------------------------------------------------------------
@@ -654,32 +661,22 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
         scale_velo   += dt * prox                           # proximity scaling (undiscounted)
 
         # REPLAY BUFFER WRITES -------------------------------------------------------------
-        # tuple at sampled tick t = (s_t, a_t, r_t, s_{t+1}, done_t).
         # at this iteration (total_ticks): obs = s_t, action_matrix = a_t, dt*score = r_{t-1}.
-        # so:  match t_idx == total_ticks       -> write s, a
-        #      match t_idx == total_ticks - 1   -> write r (this iter's score) and s' (this iter's obs)
-        if t_idx is not None:
-            match_sa = (t_idx == total_ticks)            # (N, S, k)
-            if match_sa.any():
-                n_i, s_i, k_i = np.where(match_sa)
-                buffer[n_i, s_i, k_i, :input_dim] = obs[n_i, :, s_i]
-                buffer[n_i, s_i, k_i, input_dim:input_dim + action_dim] = action_matrix[n_i, :, s_i]
+        if explorers.size:
             if total_ticks > 0:
-                match_rs = (t_idx == total_ticks - 1)
-                if match_rs.any():
-                    n_i, s_i, k_i = np.where(match_rs)
-                    buffer[n_i, s_i, k_i, input_dim + action_dim] = dt * score[n_i, s_i]
-                    buffer[n_i, s_i, k_i, input_dim + action_dim + 1:-1] = obs[n_i, :, s_i]
-                # pairs that crashed this tick: write the whole crash tuple to the last slot
-                n_i, s_i = np.where(newly_crashed)
-                if n_i.size:
-                    buffer[n_i, s_i, -1, :input_dim] = last_obs[n_i, :, s_i]
-                    buffer[n_i, s_i, -1, input_dim:input_dim + action_dim] = last_action[n_i, :, s_i]
-                    buffer[n_i, s_i, -1, input_dim + action_dim] = dt * score[n_i, s_i]
-                    buffer[n_i, s_i, -1, input_dim + action_dim + 1:-1] = obs[n_i, :, s_i]
-                    buffer[n_i, s_i, -1, -1] = 1.0
-            last_obs, last_action = obs, action_matrix
-        elif full_buffer:
+                step        = (total_ticks - 1) % row_ticks      # which tick of the row this reward is for
+                row_reward += discount_t ** step * dt * score[explorers]
+                done        = newly_crashed[explorers]
+                # save a row when it is complete, or right away when the drone crashes
+                ended       = done | ((step == row_ticks - 1) & ~crashed[explorers])
+                if ended.any():
+                    row = np.concatenate([row_obs, row_action, row_reward[:, None], obs[explorers],
+                                          done[:, None], own_action], axis=1)      # (E, row_width, S)
+                    rows.append(row.transpose(0, 2, 1)[ended].astype(np.float32))
+            if total_ticks % row_ticks == 0:
+                row_obs, row_action = obs[explorers], action_matrix[explorers]
+                row_reward = np.zeros((explorers.size, S), dtype=np.float32)
+        if full_buffer:
             # full-buffer mode: at iteration total_ticks, obs=s_t, action=a_t.
             # write (s_t, a_t) to slot total_ticks; write (r_{t-1}, s_t) to slot total_ticks-1.
             if total_ticks < T_max - 1:
@@ -724,25 +721,19 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
     effort_velo  *= survived
     scale_velo   *= survived
 
-    # replay buffer: drop only the tuples whose sampled tick was at or after the
-    # (drone, seed)'s crash. pre-crash ticks from a later-crashing pair are kept.
-    if buffer is not None and crash_tick is not None and t_idx is not None:
-        # the tuple at crash_tick - 1 is the crash itself: it lives in the last slot, so a
-        # random draw of that tick is dropped as a duplicate.
-        valid  = np.concatenate([t_idx < crash_tick[:, :, None] - 1,
-                                 buffer[:, :, -1:, -1] > 0], axis=2)   # (N, S, ticks_per_drone + 1)
-        buffer = buffer[valid]                    # (n_valid, tuple_width)
-    elif buffer is not None and full_buffer:
+    if full_buffer:
         # in full-buffer mode every tick has a slot; mask by both crash_tick and
         # the actual loop length (covers early-exit when all pairs crashed).
         K = buffer.shape[2]
         tick_range = np.arange(K)[None, None, :]                          # (1,1,K)
         # slot i has both (s,a) and (r,s') only if iter i+1 ran, i.e. i < total_ticks-1.
         valid = tick_range < (total_ticks - 1)
-        if crash_tick is not None:
-            valid = valid & (tick_range < crash_tick[:, :, None])         # (N,S,K)
+        valid = valid & (tick_range < crash_tick[:, :, None])             # (N,S,K)
         valid = np.broadcast_to(valid, buffer.shape[:3])
         buffer = buffer[valid]                                            # (n_valid, tuple_width)
+
+    elif explorers.size:
+        buffer = np.concatenate(rows) if rows else np.empty((0, row_width), dtype=np.float32)
 
     # finalize descriptors and fitness
     var_acti = (sum_acti2 / total_ticks) - (sum_acti / total_ticks)**2 # (N, act, S)
@@ -791,7 +782,7 @@ def sim(individuals: list[Individual], settings, seed=None, ticks_per_drone: int
                  'per_effort' : effort_velo.mean(axis=1),
                  'per_scale'  : scale_velo.mean(axis=1),
                  'S'          : S,
-                 'buffer'     : buffer.reshape(-1, tuple_width) if buffer is not None else None}
+                 'buffer'     : buffer}
 
     if log_per_tick:
         # trim to actual ticks executed (in case loop exited early via all-crashed break)
@@ -816,22 +807,17 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     if cpus == 0:
         raise RuntimeError('os.cpu_count() returned None')
 
-    # replay buffer sizing — per (drone, seed) sample count.
-    # ticks_per_drone = ceil(tuples_per_gen / (pop_size * trials)).
+    # most replay rows to keep from this call
     with open(config_path, 'rb') as f:
         cfg = tomllib.load(f)
     tuples_per_gen = cfg['critic']['tuples_per_gen']
-    S              = cfg['trainer']['trials']
     pop            = len(indivs)
-    ticks_per_drone = -(-tuples_per_gen // (pop * S))  # ceil div
-    if full_buffer:
-        ticks_per_drone = -1  # sentinel -> sim() records every tick
 
     # one group per core
     chunk_size = -(-pop // cpus)  # ceil div
     chunks = [indivs[i:i + chunk_size] for i in range(0, pop, chunk_size)]
 
-    args = [(chunk, settings, seed, ticks_per_drone) for chunk in chunks]
+    args = [(chunk, settings, seed, full_buffer) for chunk in chunks]
     chunk_results = Mpool.starmap(sim, args)
 
     scored = []
@@ -858,8 +844,12 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
             buffer_chunks.append(stat['buffer'])
         S_val = stat['S']
 
-    # compile replay buffers across chunks. axis 0 = episodes ((drone, seed) pairs).
+    # compile replay buffers across chunks. None when no drone explored.
     stats['buffer'] = np.concatenate(buffer_chunks, axis=0) if buffer_chunks else None
+    # over the limit: keep a random share, so every flight and moment stays equally likely
+    if stats['buffer'] is not None and not full_buffer and len(stats['buffer']) > tuples_per_gen:
+        keep = np.random.default_rng().choice(len(stats['buffer']), size=tuples_per_gen, replace=False)
+        stats['buffer'] = stats['buffer'][keep]
     # if stats['buffer'] is not None:
     #     buf = stats['buffer']
     #     with open(config_path, 'rb') as f:

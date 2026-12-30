@@ -66,7 +66,7 @@ def fly(brains, settings, seed, **info):
     """
     sim1.brain = lambda _: Relay(brains)
     featured   = brains[-1][1]
-    featured, stats = sim(featured, settings, seed=seed, ticks_per_drone=-1, log_per_tick=True)
+    featured, stats = sim(featured, settings, seed=seed, full_buffer=True, log_per_tick=True)
     rel = stats['tick_rel']                              # drone - target
     N, S, T = rel.shape
     with open(config_path, 'rb') as f:
@@ -211,7 +211,7 @@ def draw_arms(screen, x, y, stats):
     maker = stats.get('best_arm')
     notes = [('Best drone made by', ARMS.get(maker, maker) if maker else '-')]
     if 'critic' in arms:
-        notes.append(('Critic drones now', f"{arms['critic']['made']} of {stats['critic_cap']}"))
+        notes.append(('Critic arms now', f"{arms['critic']['made']} of {stats['critic_cap']}"))
     if 'critic_guess' in stats:
         notes.append(("Critic's expected reward", f"{stats['critic_guess']:.2f}"))
 

@@ -47,6 +47,10 @@ class _drone_net(nn.Module):
 
 class Critic():
     def __init__(self, path: str|None = None) -> None:
+        with open('config.toml', 'rb') as f:
+            conf = tomllib.load(f)['critic']
+        self.mu = conf['discount'] ** conf['row_ticks']    # one row covers row_ticks ticks
+
         self.net = Net()
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=1e-3)
         if path:
@@ -62,24 +66,20 @@ class Critic():
             "opt": self.optimizer.state_dict(),
         }, path)
 
-    def learn(self, buffer, brain):
-        # buffer shape: n rows, 60 columns
-        # buffer description: current state 0-26, current action 27-30, reward 31, next state 32-58, crashed 59
+    def learn(self, buffer):
+        # buffer shape: n rows, 64 columns
+        # buffer description: current state 0-26, current action 27-30, reward 31, next state 32-58, crashed 59,
+        #                     the drone's own next action 60-63 (before any nudge)
         inputs = buffer[:, 0:31]
         reward = buffer[:, 31:32]
         nextState = buffer[:, 32:59]
         crashed = buffer[:, 59:60]
-        mu = .99
+        nextAction = buffer[:, 60:64]
 
         # no_grad: y is a fixed answer to aim at, so nothing in here gets trained
         with torch.no_grad():
-            # brain.forward is NumPy, shape (drones, 27 inputs, n) -> (drones, 4 actions, n). brain holds one drone.
-            # .T swaps rows and columns, [None] adds the drones axis, [0] takes it off again
-            obs = nextState.numpy().T[None]
-            nextAction = torch.from_numpy(brain.forward(obs)[0].T)
-
             nextInputs = torch.cat([nextState, nextAction], dim=1) # join columns: n rows, 31 columns
-            y = reward + self.slow.forward(nextInputs) * mu *(1-crashed)
+            y = reward + self.slow.forward(nextInputs) * self.mu * (1-crashed)
 
         predictions = self.net.forward(inputs)
         loss = ((predictions - y)**2).mean()
@@ -120,9 +120,9 @@ class Critic():
                     net.layers[2*i].weight.copy_(torch.from_numpy(weights))
                     net.layers[2*i].bias.copy_(torch.from_numpy(biases))
 
-            opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+            opt = torch.optim.Adam(net.parameters(), lr=1e-4)
 
-            for _ in range(50):
+            for _ in range(5):
                 # training step for drone
                 sample = torch.from_numpy(buffer.sample(256))
 

@@ -12,3 +12,5 @@ class Individual:
     stats:       list|None  = None
     improv:      float|None = None
     instance                = None
+    # random nudge size for each of the 4 actions (standard deviation). all zeros = flies normally
+    explore:     tuple      = (0.0, 0.0, 0.0, 0.0)
