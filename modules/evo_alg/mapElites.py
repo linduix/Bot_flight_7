@@ -453,6 +453,8 @@ class algorithm():
         for k, last in self.arm_stats.items():
             flown, got_in, gain = (sum(gen.get(k, (0, 0, 0.0))[i] for gen in self.arm_history) for i in range(3))
             arm_stats[k] = {**last, 'flown': flown, 'got_in': got_in, 'gain': gain}
+            if k == 'critic':
+                arm_stats[k]['all_flown'] = flown * self.arm_size[k]    # with the drones that don't count
         stats = {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
                  'arms': arm_stats, 'arm_gens': len(self.arm_history),
                  'critic_cap': self.arm_cap['critic'] // self.arm_size['critic']}   # in arms, one main drone each

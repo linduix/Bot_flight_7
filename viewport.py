@@ -205,7 +205,7 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
 
 
 def draw_arms(screen, x, y, stats):
-    """One row per arm, over the last generations: drones per generation, share that got into the archive,
+    """One row per arm, over the last generations: drones per generation (Got in and Gain count only the critic's main ones), share that got into the archive,
     and fitness added per 100 drones, with a bar to compare it. Orange made the best drone."""
     arms, row = stats['arms'], 19
     maker = stats.get('best_arm')
@@ -233,7 +233,10 @@ def draw_arms(screen, x, y, stats):
         color = hud.ORANGE if tag == maker else hud.WHITE
         flown = arm['flown']
         hud.write(screen, ARMS.get(tag, tag), left, mid, 12, color=color)
-        hud.write(screen, f'{flown / max(gens, 1):.0f}', left + 106, mid, 12, align=1)
+        drones = f'{flown / max(gens, 1):.0f}'
+        if 'all_flown' in arm:      # the critic flies more drones than the main ones that count
+            drones = f"{arm['all_flown'] / max(gens, 1):.0f} ({drones} main)"
+        hud.write(screen, drones, left + 106, mid, 12, align=1)
         hud.write(screen, f"{arm['got_in'] / flown:.1%}" if flown else '-', left + 146, mid, 12, bold=True, align=1)
         if gain.get(tag):
             screen.blit(hud.box(max(3, round(22 * gain[tag] / most)), 8, hud.ORANGE if tag == maker else hud.BLUE, 2), (left + 152, mid - 4))
