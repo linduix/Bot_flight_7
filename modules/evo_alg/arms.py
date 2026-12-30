@@ -277,16 +277,20 @@ class critic():
     def tell(self, individuals: list[Individual], archive: Archive):
         # every CHECK generations: keep the training if main beat best on average, else go back to best.
         # both fly the same courses, and one bad generation alone doesn't decide it.
+        # returns that check's result: 1 training helped, -1 it hurt, 0 no difference, None = no check this time.
+        result = None
         main, best = sorted(individuals, key=lambda i: i.reference)
         self.gaps.append(main.fitness - best.fitness)
         if len(self.gaps) >= self.CHECK:
-            if np.mean(self.gaps) > 0:
+            result = int(np.sign(np.mean(self.gaps)))
+            if result > 0:
                 self.best = self._copy(main)
             else:
                 self.main = self._copy(self.best)
             self.gaps = []
         # the next ask() makes fresh explorers from the trained drone
         self.main = self.net.train([self.main], self.buffer)[0]
+        return result
 
 class stateless_wrapper(object):
     def __init__(self, func) -> None:

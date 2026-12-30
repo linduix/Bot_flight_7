@@ -115,6 +115,29 @@ def graph(values, w, h):
     return shrink(fill)
 
 
+@lru_cache(4)
+def share_graph(gains, colors, w, h):
+    """Stacked bands, first on top, that always fill the height: each one's share of the total over time.
+    gains: one tuple per band, oldest first. Neighbouring points are averaged, so one lucky point is no spike."""
+    n, reach = len(gains[0]), max(1, len(gains[0]) // 25)
+    edges = []                                               # per point: where each band starts, 0 (top) to 1
+    for i in range(n):
+        near  = [sum(g[max(0, i - reach):i + reach + 1]) for g in gains]
+        if sum(near) > 0:
+            edges.append([sum(near[:k]) / sum(near) for k in range(len(gains) + 1)])
+        elif edges:                                          # nobody gained: hold the last shares
+            edges.append(edges[-1])
+    edges = [edges[0]] * max(n - len(edges), 2 - n) + edges  # before the first gain
+    xs    = [i * w * SS / (len(edges) - 1) for i in range(len(edges))]
+    lines = [[(x, e[k] * h * SS) for x, e in zip(xs, edges)] for k in range(len(gains) + 1)]
+    surf  = canvas(w, h)
+    for color, top, bottom in zip(colors, lines, lines[1:]):
+        pg.draw.polygon(surf, color, top + bottom[::-1])
+    for line in lines[1:-1]:                                 # thin gaps between the bands
+        pg.draw.lines(surf, CARD, False, line, SS)
+    return shrink(surf)
+
+
 def line_graph(screen, x, y, w, h, lines, total, colors):
     """Lines growing from left to right. lines: [line, tick], 0 (bottom) to 1 (top).
     total: ticks across the full width. Redrawn every frame, so it isn't cached."""

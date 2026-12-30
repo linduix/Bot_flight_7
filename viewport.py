@@ -39,8 +39,9 @@ WINDOW  = 200                                # generations in the sliding graph
 SIDE, MARGIN = 232, 16                       # width of the side cards, gap to the window's edge
 VECTORS = (('Ideal velocity', (230, 90, 220)), ('Velocity', (80, 200, 255)),
            ('Ideal thrust', (255, 170, 40)), ('Actual thrust', (255, 80, 80)))
-ARMS    = {'cma_improv': 'CMA improve', 'cma_fit': 'CMA fitness', 'random': 'Random', 'gaussian': 'Gaussian',
-           'iso': 'ISO', 'critic': 'Critic'}
+ARMS    = (('ISO', ('iso',), (45, 190, 170)), ('CMA improve', ('cma_improv',), (65, 135, 235)),      # bands from the top
+           ('CMA fitness', ('cma_fit',), (155, 110, 230)), ('Critic', ('critic',), (255, 125, 95)),
+           ('Random, Gauss', ('random', 'gaussian'), (140, 140, 140)))
 PARTS   = (('Score', hud.ORANGE), ('Closeness', hud.BLUE), ('Track', (150, 110, 230)),
            ('Effort', hud.GREEN), ('Smooth thrust', (240, 220, 90)))
 
@@ -164,12 +165,13 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
         screen.blit(hud.graph(shown, w, graph_h), graph_rect)
         text = 'since opening' if view['whole'] else f'last {len(shown)} generations'
         hud.write(screen, f'Best fitness, {text}', x + SIDE // 2, top + graph_h + 11, 12, align=0.5)
-    if vectors:
-        top, below = hud.card(screen, x, below, SIDE, 'Vectors', extra=2 * hud.ROW)
+    if vectors:                                  # one line above the buttons, the side has no room left
+        wide = 116 * len(vectors) + 4
+        left, mid = (vis.SCREEN_W - wide) // 2, vis.SCREEN_H - 82
+        hud.panel(screen, left, mid - 13, wide, 26)
         for k, (name, color) in enumerate(vectors):
-            left, mid = inner + 106 * (k % 2), top + hud.ROW * (k // 2) + hud.ROW // 2
-            screen.blit(hud.box(10, 10, color, 5), (left, mid - 5))
-            hud.write(screen, name, left + 15, mid, 13)
+            screen.blit(hud.box(10, 10, color, 5), (left + 14 + 116 * k, mid - 5))
+            hud.write(screen, name, left + 29 + 116 * k, mid, 12)
     if arms:
         draw_arms(screen, x, below, stats)
 
@@ -205,46 +207,42 @@ def draw_dashboard(screen, view, flight, hl, course, tick, crashed, vectors):
 
 
 def draw_arms(screen, x, y, stats):
-    """One row per arm, over the last generations: drones per generation (Got in and Gain count only the critic's main ones), share that got into the archive,
-    and fitness added per 100 drones, with a bar to compare it. Orange made the best drone."""
-    arms, row = stats['arms'], 19
-    maker = stats.get('best_arm')
-    notes = [('Best drone made by', ARMS.get(maker, maker) if maker else '-')]
-    if 'critic' in arms:
-        notes.append(('Critic arms now', f"{arms['critic']['made']} of {stats['critic_cap']}"))
-    if 'critic_guess' in stats:
-        notes.append(("Critic's expected reward", f"{stats['critic_guess']:.2f}"))
+    """Each arm's share of all fitness gained, over the run, and a row of numbers per arm.
+    The critic's gain per 100 counts only its main drones: its explorers can't enter the archive."""
+    arms, row, graph_h, gray = stats['arms'], 19, 96, (170, 170, 170)
+    maker  = next((name for name, tags, _ in ARMS if stats.get('best_arm') in tags), '-')
+    effect = stats.get('critic_effect')          # missing until there are enough checks
+    notes  = [('Best drone made by', maker),
+              ('Critic arms now', f"{arms['critic']['made']} of {stats['critic_cap']}"),
+              ('Critic effectiveness, -1 to 1', '-' if effect is None else f'{effect:+.2f}')]
+    run    = stats.get('arm_run', {'gains': {}})     # missing from older trainers
+    gains  = tuple(tuple(map(sum, zip(*(run['gains'].get(tag, ()) for tag in tags)))) for _, tags, _ in ARMS)
+    total  = sum(map(sum, gains))
+    above  = graph_h + 20 if total else 0
 
-    gens = stats.get('arm_gens')
-    if gens is None:                             # an older trainer sends only its last generation, without gain
-        gens = 1
-        arms = {tag: {'flown': arm['made'], 'got_in': arm['made'] * (arm['success'] or 0), 'gain': None}
-                for tag, arm in arms.items()}
-    gain = {tag: 100 * arm['gain'] / arm['flown'] for tag, arm in arms.items() if arm['flown'] and arm['gain'] is not None}
-    most = max(gain.values(), default=0) or 1
-
-    title  = f"Arms, last {gens} generation{'' if gens == 1 else 's'}"
-    top, _ = hud.card(screen, x, y, SIDE, title, extra=row * (1 + len(arms) + len(notes)))
+    top, _ = hud.card(screen, x, y, SIDE, 'Who is improving the drones', extra=above + row * (1 + len(ARMS) + len(notes)))
     left, right = x + hud.PAD, x + SIDE - hud.PAD
-    for text, end in (('Drones', left + 106), ('Got in', left + 146), ('Gain/100', right)):
-        hud.write(screen, text, end, top + row // 2, 11, color=(170, 170, 170), align=1)
-    for k, (tag, arm) in enumerate(arms.items(), 1):
-        mid   = top + row * k + row // 2
-        color = hud.ORANGE if tag == maker else hud.WHITE
-        flown = arm['flown']
-        hud.write(screen, ARMS.get(tag, tag), left, mid, 12, color=color)
-        drones = f'{flown / max(gens, 1):.0f}'
-        if 'all_flown' in arm:      # the critic flies more drones than the main ones that count
-            drones = f"{arm['all_flown'] / max(gens, 1):.0f} ({drones} main)"
-        hud.write(screen, drones, left + 106, mid, 12, align=1)
-        hud.write(screen, f"{arm['got_in'] / flown:.1%}" if flown else '-', left + 146, mid, 12, bold=True, align=1)
-        if gain.get(tag):
-            screen.blit(hud.box(max(3, round(22 * gain[tag] / most)), 8, hud.ORANGE if tag == maker else hud.BLUE, 2), (left + 152, mid - 4))
-        hud.write(screen, f'{gain[tag]:.3f}' if tag in gain else '-', right, mid, 12, bold=True, align=1)
-    for k, (name, value) in enumerate(notes, 1 + len(arms)):
-        mid = top + row * k + row // 2
-        hud.write(screen, name, left, mid, 12)
-        hud.write(screen, value, right, mid, 12, bold=True, align=1)
+    if total:
+        screen.blit(hud.share_graph(gains, tuple(color for *_, color in ARMS), right - left, graph_h), (left, top + 2))
+        hud.write(screen, f"gen {run['start'] if run['start'] > 1 else 0:,}", left, top + graph_h + 10, 11, color=gray)
+        hud.write(screen, 'now', right, top + graph_h + 10, 11, color=gray, align=1)
+    top += above + row // 2
+    ends = (left + 124, left + 170, right)
+    for text, end in zip(('Flying', 'Gain/100', 'Run'), ends):
+        hud.write(screen, text, end, top, 11, color=gray, align=1)
+    for k, ((name, tags, color), gained) in enumerate(zip(ARMS, gains), 1):
+        mine  = [arms[tag] for tag in tags]
+        flown = sum(arm.get('flown', 0) for arm in mine)
+        screen.blit(hud.box(10, 10, color, 3), (left, top + row * k - 5))
+        hud.write(screen, name, left + 15, top + row * k, 12)
+        values = (sum(arm.get('all_made', arm['made']) for arm in mine),
+                  f"{100 * sum(arm['gain'] for arm in mine) / flown:.2f}" if flown else '-',
+                  f'{sum(gained) / total:.0%}' if total else '-')
+        for value, end in zip(values, ends):
+            hud.write(screen, f'{value}', end, top + row * k, 12, bold=True, align=1)
+    for k, (name, value) in enumerate(notes, 1 + len(ARMS)):
+        hud.write(screen, name, left, top + row * k, 11, color=gray)
+        hud.write(screen, value, right, top + row * k, 11, color=gray, align=1)
 
 
 def live_badge(listener, stats, age):

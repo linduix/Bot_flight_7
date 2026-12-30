@@ -7,12 +7,38 @@ import numpy as np
 import tomllib
 import os
 import torch
-from modules.evo_alg.critic import Critic, INPUTS
+from modules.evo_alg.critic import Critic
 from modules.simulation.sim1 import CRITIC_EXTRAS
 
 DROP_EVERY = 5     # generations between dropping the weakest arm
 PATIENCE   = 10    # generations a new arm is safe from that
 ARM_WINDOW = 100   # generations the live view's arm numbers cover
+RUN_POINTS = 200   # most points in the whole-run history
+CHECKS, MIN_CHECKS = 100, 20   # critic checks its effectiveness averages, and the fewest it needs
+
+
+class RunHistory:
+    """Fitness each arm type added over the whole run, in at most RUN_POINTS points. When they are
+    full, neighbours are added together and each point covers twice as many generations."""
+    def __init__(self, start: int) -> None:
+        self.start  = start     # first generation recorded
+        self.span   = 1         # generations per point
+        self.filled = 0         # generations in the newest point
+        self.points: list[dict[str, float]] = []
+
+    def add(self, gained: dict[str, float]) -> None:
+        if not self.points or self.filled == self.span:
+            if len(self.points) == RUN_POINTS:
+                self.points = [self.total(*self.points[i:i + 2]) for i in range(0, RUN_POINTS, 2)]
+                self.span  *= 2
+            self.points.append({})
+            self.filled = 0
+        self.points[-1] = self.total(self.points[-1], gained)
+        self.filled += 1
+
+    @staticmethod
+    def total(a: dict[str, float], b: dict[str, float]) -> dict[str, float]:
+        return {k: a.get(k, 0.0) + b.get(k, 0.0) for k in {**a, **b}}
 
 
 class MAB():
@@ -203,6 +229,8 @@ class algorithm():
         self.arm_stats: dict[str, dict] = {}   # last gen's drones and success per arm type, for the live view
         # per gen, newest last: {arm type: (drones flown, drones that got in, fitness gained)}. display only.
         self.arm_history: list[dict[str, tuple]] = []
+        self.run_history = RunHistory(1)      # gen 0 is the random bootstrap
+        self.critic_checks: list[int] = []    # newest last: 1 = training beat the arm's best version, -1 = lost to it
 
     def propose(self, qty, Mpool=None) -> tuple[ list[Individual], dict ]:
         # initial bootsrap
@@ -317,7 +345,9 @@ class algorithm():
 
 
         for i, indvs in instance_indvs.items():
-            self.active[i].tell(indvs, self.archive)
+            result = self.active[i].tell(indvs, self.archive)
+            if result is not None:      # only critic arms check themselves
+                self.critic_checks = (self.critic_checks + [result])[-CHECKS:]
 
         # share of each stateful arm's drones that got in, one number per gen
         for idx, indvs in instance_indvs.items():
@@ -370,6 +400,7 @@ class algorithm():
         if self.gen > 0:
             self.arm_history.append({k: (n, int(bandit_score[k]), gained[k]) for k, n in made.items()})
             self.arm_history = self.arm_history[-ARM_WINDOW:]
+            self.run_history.add(gained)
 
         # score = share of the type's own drones that got into the archive, so neither
         # the number of arms nor their size is an advantage
@@ -434,7 +465,8 @@ class algorithm():
 
     def state(self) -> dict:
         # what a checkpoint keeps
-        return {'archive': self.archive, 'gen': self.gen, 'arm_history': self.arm_history}
+        return {'archive': self.archive, 'gen': self.gen, 'arm_history': self.arm_history,
+                'run_history': vars(self.run_history), 'critic_checks': self.critic_checks}
 
     def load_state(self, data: dict):
         # new checkpoints store only the archive + gen; old ones store the whole alg
@@ -443,6 +475,13 @@ class algorithm():
         self.archive.res = res
         self.gen         = data['gen']     if 'gen'     in data else data['alg'].gen
         self.arm_history = data.get('arm_history', [])     # missing from older checkpoints
+        self.critic_checks = data.get('critic_checks', [])
+        self.run_history = RunHistory(self.gen - len(self.arm_history))
+        if 'run_history' in data:
+            vars(self.run_history).update(data['run_history'])
+        else:       # an older checkpoint: start from the last generations it does have
+            for gen in self.arm_history:
+                self.run_history.add({k: gain for k, (_, _, gain) in gen.items()})
 
     def live_view(self) -> tuple:
         # drones for the live viewer, their (row, col) on its 3x3 screen, and the alg's own stats
@@ -454,17 +493,17 @@ class algorithm():
             flown, got_in, gain = (sum(gen.get(k, (0, 0, 0.0))[i] for gen in self.arm_history) for i in range(3))
             arm_stats[k] = {**last, 'flown': flown, 'got_in': got_in, 'gain': gain}
             if k == 'critic':
-                arm_stats[k]['all_flown'] = flown * self.arm_size[k]    # with the drones that don't count
+                arm_stats[k]['all_made'] = last['made'] * self.arm_size[k]    # with the drones that don't count
         stats = {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
                  'arms': arm_stats, 'arm_gens': len(self.arm_history),
+                 'arm_run': {'start': self.run_history.start,
+                             'gains': {k: [round(p.get(k, 0.0), 4) for p in self.run_history.points] for k in arm_stats}},
                  'critic_cap': self.arm_cap['critic'] // self.arm_size['critic']}   # in arms, one main drone each
         top = self.elites(top=1)
         if top:
             stats['best_arm'] = top[0].tag
-        if self.buffer.size > 0:
-            # the critic's average guess of the reward still to come
-            with torch.no_grad():
-                stats['critic_guess'] = float(self.critic.net(torch.from_numpy(self.buffer.sample(256)[:, :INPUTS])).mean())
+        if len(self.critic_checks) >= MIN_CHECKS:
+            stats['critic_effect'] = float(np.mean(self.critic_checks))
         return featured, coords, stats
 
     def log(self, propose_stats, update_stats) -> tuple[str, str]:
