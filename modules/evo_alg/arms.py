@@ -6,6 +6,7 @@ if TYPE_CHECKING:
     from modules.evo_alg.critic import Critic
 
 from modules.individual import Individual
+from modules.evo_alg.critic import train
 import numpy as np
 import tomllib
 
@@ -251,9 +252,9 @@ class critic():
     kill = False    # set True to end the arm early
     CHECK = 5       # generations between checks against the best version
 
-    def __init__(self, net: Critic, buffer: ReplayBuffer, archive: Archive, cells: list[tuple[int, int]]) -> None:
-        self.net    = net       # the one shared critic
-        self.buffer = buffer    # flight records to train on
+    def __init__(self, critics: list[Critic], buffer: ReplayBuffer, archive: Archive, cells: list[tuple[int, int]]) -> None:
+        self.critics = critics    # the two shared critics
+        self.buffer  = buffer     # flight records to train on
 
         # pick a random drone from the free cells, and remember the cell so no other critic arm takes it
         self.cell = cells[np.random.default_rng().integers(len(cells))]
@@ -289,7 +290,7 @@ class critic():
                 self.main = self._copy(self.best)
             self.gaps = []
         # the next ask() makes fresh explorers from the trained drone
-        self.main = self.net.train([self.main], self.buffer)[0]
+        self.main = train(self.critics, [self.main], self.buffer)[0]
         return result
 
 class stateless_wrapper(object):

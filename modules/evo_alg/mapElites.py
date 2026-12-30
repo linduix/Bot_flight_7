@@ -6,8 +6,7 @@ from typing import cast
 import numpy as np
 import tomllib
 import os
-import torch
-from modules.evo_alg.critic import Critic
+from modules.evo_alg.critic import Critic, learn, load_critics, save_critics
 from modules.simulation.sim1 import CRITIC_EXTRAS
 
 DROP_EVERY = 5     # generations between dropping the weakest arm
@@ -160,7 +159,7 @@ class Archive():
         return cast(list[Individual], indv)
 
 class ReplayBuffer():
-    """Rolling store of the newest `cap` flight records, one per row: (s, a, r, s', done, next a)."""
+    """Rolling store of the newest `cap` flight records, one per row: (s, a, r, s', done)."""
     def __init__(self, cap: int, width: int) -> None:
         self.data = np.empty((cap, width), dtype=np.float32) # takes up no real memory until rows are written
         self.cap  = cap
@@ -198,12 +197,12 @@ class algorithm():
         layers = config['network']['layers']
         critic = config['critic']
         self.buffer = ReplayBuffer(cap   = int(critic['buffer_cap'] * critic['tuples_per_gen']),
-                                   width = 2 * (layers[0] + CRITIC_EXTRAS) + 2 * layers[-1] + 2)
+                                   width = 2 * (layers[0] + CRITIC_EXTRAS) + layers[-1] + 2)
 
+        # two critics with different random starts, shared by all critic arms. the lower rating always counts
+        self.critics = [Critic(), Critic()]
         if os.path.exists('data/critic.pt'):
-            self.critic = Critic('data/critic.pt')
-        else:
-            self.critic = Critic()
+            load_critics('data/critic.pt', self.critics)
 
         # Bench rotation bandit design
         self.active: list[object] = []
@@ -224,7 +223,7 @@ class algorithm():
             'random'    : arms.random,
             'gaussian'  : arms.gaussian,
             'iso'       : arms.iso,
-            'critic'    : lambda: arms.critic(self.critic, self.buffer, self.archive, self.free_cells()),
+            'critic'    : lambda: arms.critic(self.critics, self.buffer, self.archive, self.free_cells()),
         }
 
         self.bandit = MAB(list(self.bench.keys()))
@@ -438,13 +437,12 @@ class algorithm():
         stats['coverage']     = int(occupied.sum()) / (self.archive.res * self.archive.res)
         stats['archive_best'] = float(self.archive.fit[occupied].max()) if occupied.any() else None
 
-        # train the critic on the explorers' past flights
-        if self.buffer.size > 0:
-            for _ in range(200):
-                batch = torch.from_numpy(self.buffer.sample(256))
-                self.critic.learn(batch)
+        # train the critics on past flights. each critic arm's drone is a pilot
+        pilots = [inst.main for inst in self.active if inst.tag == 'critic']
+        if self.buffer.size > 0 and pilots:
+            learn(self.critics, self.buffer, pilots)
             os.makedirs('data', exist_ok=True)
-            self.critic.save('data/critic.pt')
+            save_critics('data/critic.pt', self.critics)
 
         # increment gen
         self.gen += 1
