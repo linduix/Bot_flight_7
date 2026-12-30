@@ -174,7 +174,7 @@ class algorithm():
         # Bench rotation bandit design
         self.active: list[object] = []
         self.stateful = {'cma_improv', 'cma_fit', 'critic'}
-        # drones each arm makes per generation. critic: 1 main drone + 9 explorers
+        # drones each arm makes per generation. critic: 1 main drone, its best version so far, 8 explorers
         self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
         # an arm type gets no new arms once it holds this many drones. no entry = no limit
         self.arm_cap  = {'critic': 100}
@@ -260,6 +260,9 @@ class algorithm():
         for i in individuals:
             # explorers only fly to fill the buffer: no archive, no bandit
             if any(i.explore):
+                continue
+            if i.reference:
+                instance_indvs[i.instance].append(i)
                 continue
             if i.tag in made:
                 made[i.tag] += 1

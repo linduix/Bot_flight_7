@@ -248,7 +248,8 @@ class cma_improv(cma_fit):
 class critic():
     tag = 'critic'
     stateful = True
-    kill = False    # set True to end the arm early. update() already drops it after 10 gens with no archive insert
+    kill = False    # set True to end the arm early
+    CHECK = 5       # generations between checks against the best version
 
     def __init__(self, net: Critic, buffer: ReplayBuffer, archive: Archive, cells: list[tuple[int, int]]) -> None:
         self.net    = net       # the one shared critic
@@ -256,20 +257,35 @@ class critic():
 
         # pick a random drone from the free cells, and remember the cell so no other critic arm takes it
         self.cell = cells[np.random.default_rng().integers(len(cells))]
-        self.main = self._copy(archive.get(*self.cell))
+        self.best = self._copy(archive.get(*self.cell))   # best version so far
+        self.main = self._copy(self.best)                 # the version being trained
+        self.gaps = []    # main's score minus best's, one per generation since the last check
 
     def _copy(self, d: Individual, explore=(0.0, 0.0, 0.0, 0.0)) -> Individual:
         # own copy of the weights, so training never changes a drone that sits in the archive
         return Individual(self.tag, d.weights.astype(np.float32), d.biases.astype(np.float32), None, explore=explore)
 
     def ask(self, archive: Archive, qty) -> list[Individual]:
-        # the main drone, plus copies of it that fly with nudged actions to give the critic something to learn from.
+        # the main drone, its best version so far on the same courses, and copies of the main drone that fly
+        # with nudged actions to give the critic something to learn from.
         # nudges are 5 to 10% of each action's range: thrust spans 1 (0 to 1), gimbal rate spans 2 (-1 to 1)
-        sizes = np.linspace(0.05, 0.10, qty - 1)
-        return [self._copy(self.main)] + [self._copy(self.main, (s, s, 2*s, 2*s)) for s in sizes.tolist()]
+        sizes = np.linspace(0.05, 0.10, qty - 2)
+        best  = self._copy(self.best)
+        best.reference = True
+        return [self._copy(self.main), best] + [self._copy(self.main, (s, s, 2*s, 2*s)) for s in sizes.tolist()]
 
     def tell(self, individuals: list[Individual], archive: Archive):
-        # the next ask() makes fresh explorers from the improved drone
+        # every CHECK generations: keep the training if main beat best on average, else go back to best.
+        # both fly the same courses, and one bad generation alone doesn't decide it.
+        main, best = sorted(individuals, key=lambda i: i.reference)
+        self.gaps.append(main.fitness - best.fitness)
+        if len(self.gaps) >= self.CHECK:
+            if np.mean(self.gaps) > 0:
+                self.best = self._copy(main)
+            else:
+                self.main = self._copy(self.best)
+            self.gaps = []
+        # the next ask() makes fresh explorers from the trained drone
         self.main = self.net.train([self.main], self.buffer)[0]
 
 class stateless_wrapper(object):
