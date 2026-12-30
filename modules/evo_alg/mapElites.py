@@ -10,6 +10,8 @@ import torch
 from modules.evo_alg.critic import Critic, INPUTS
 from modules.simulation.sim1 import CRITIC_EXTRAS
 
+DROP_EVERY = 5     # generations between dropping the weakest arm
+PATIENCE   = 10    # generations a new arm is safe from that
 ARM_WINDOW = 100   # generations the live view's arm numbers cover
 
 
@@ -39,8 +41,14 @@ class MAB():
                 continue
 
             # arm_value = EMA reward + sqrt( 2 * ln(total pulls) / arm pulls )
-            exploration = np.sqrt(0.1 * np.log(self.total_pulls) / stats['pulls'])
+            # the log can't go below 0: under 1 total pull it would turn every value into nan
+            exploration = np.sqrt(0.1 * np.log(max(self.total_pulls, 1.0)) / stats['pulls'])
             stats['value'] = stats['score'] + exploration
+
+    def hold(self, arm: str):
+        # an arm that keeps its seat for another generation counts as pulled again
+        self.total_pulls += 1
+        self.arms[arm]['pulls'] += 1
 
     def pull(self, qty: int, skip=()) -> list[str]: # dict[str, int]:
         # skip: arms that can't be picked right now
@@ -178,6 +186,10 @@ class algorithm():
         self.arm_size = {'cma_improv': 50, 'cma_fit': 50, 'random': 50, 'gaussian': 50, 'iso': 50, 'critic': 10}
         # an arm type gets no new arms once it holds this many drones. no entry = no limit
         self.arm_cap  = {'critic': 100}
+        # arms compete for seats: every DROP_EVERY gens the running arm with the lowest recent success rate is dropped.
+        # patience: gens a new arm is safe, gens its success rate covers, and gens it may go without any success.
+        # critic arms get longer, since only 1 of their drones counts
+        self.patience = {'critic': 30}    # no entry = PATIENCE
         self.bench = {
             'cma_improv': arms.cma_improv,
             'cma_fit'   : arms.cma_fit,
@@ -206,6 +218,7 @@ class algorithm():
         held = {k: 0 for k in self.bench}
         for inst in self.active:
             held[inst.tag] += self.arm_size[inst.tag]
+            self.bandit.hold(inst.tag)
 
         # pull arms until the drones add up to the population. the last arm can go slightly over.
         while sum(held.values()) < qty:
@@ -306,14 +319,25 @@ class algorithm():
         for i, indvs in instance_indvs.items():
             self.active[i].tell(indvs, self.archive)
 
-        # kill stateful emitters that either converged (should_stop) or have gone
-        # >= 10 consecutive gens without a single archive update
+        # share of each stateful arm's drones that got in, one number per gen
+        for idx, indvs in instance_indvs.items():
+            n = sum(not i.reference for i in indvs)
+            self.active[idx].success = getattr(self.active[idx], 'success', []) + [instance_updates[idx] / max(n, 1)]
+
+        # every DROP_EVERY gens the weakest arm that has had its safe time gives up its seat
+        weakest = None
+        if self.gen % DROP_EVERY == 0:
+            old_enough = [a for a in self.active if a.stateful and len(a.success) >= self.patience.get(a.tag, PATIENCE)]
+            weakest = min(old_enough, key=lambda a: np.mean(a.success[-self.patience.get(a.tag, PATIENCE):]), default=None)
+
+        # kill stateful emitters that converged (should_stop), are the weakest, or have gone
+        # their whole patience without a single archive update
         killed_counts: dict[str, int] = {}
         next_active: list = []
         for idx, inst in enumerate(self.active):
             if not inst.stateful:
                 continue
-            if inst.kill:
+            if inst.kill or inst is weakest:
                 killed_counts[inst.tag] = killed_counts.get(inst.tag, 0) + 1
                 continue
             if instance_updates.get(idx, 0) > 0:
@@ -321,7 +345,7 @@ class algorithm():
                 next_active.append(inst)
             else:
                 inst.stagnation_count = getattr(inst, 'stagnation_count', 0) + 1
-                if inst.stagnation_count >= 10:
+                if inst.stagnation_count >= self.patience.get(inst.tag, PATIENCE):
                     killed_counts[inst.tag] = killed_counts.get(inst.tag, 0) + 1
                 else:
                     next_active.append(inst)
