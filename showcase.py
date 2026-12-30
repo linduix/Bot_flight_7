@@ -240,7 +240,7 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
         tti_obs = np.tanh(tti_raw / 10.0)
 
         # guidance accel commands: ZEM/ZEV at t_go = tti_raw w/ gravity, PN form, mag-capped
-        grav_body = (-1j * drone_conf['G']) * np.exp(-1j * angle)
+        grav_body = (1j * drone_conf['G']) * np.exp(-1j * angle)
         zem = delta_local - (rel_vel * tti_raw + 0.5 * grav_body * tti_raw ** 2)
         zev = v_target_local - (vel + grav_body * tti_raw)
         zem_a = zem / (tti_raw ** 2 + eps)
