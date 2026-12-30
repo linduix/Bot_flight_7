@@ -137,7 +137,7 @@ class Critic():
                     net.layers[2*i].weight.copy_(torch.from_numpy(weights))
                     net.layers[2*i].bias.copy_(torch.from_numpy(biases))
 
-            opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+            opt = torch.optim.Adam(net.parameters(), lr=2e-5)
 
             for _ in range(5):
                 # training step for drone
