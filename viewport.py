@@ -4,7 +4,7 @@
     python viewport.py --live          trainer on this computer
     python viewport.py --live NAME     trainer on a server named in your ssh config
 
-Flights come from sim1.sim itself and are only played back here, so what you see and the
+Flights come from rig_map.sim itself and are only played back here, so what you see and the
 scores on screen are what training computes, not a copy of it. When a new generation arrives, the
 rest of the current flight is flown again with the new brains, from where the drones are now.
 
@@ -24,14 +24,15 @@ import numpy as np
 import pygame as pg
 
 import modules.hud as hud
-import modules.simulation.sim1 as sim1
+import modules.simulation.rig_map as rig_map
 import modules.simulation.sim1_visual as vis
 from modules.batch_brain import brain
-from modules.simulation.sim1 import sim, approach_speed, training_courses, get_drone_conf, config_path
+from modules.simulation.rig_map import sim
+from modules.simulation.core import approach_speed, training_courses, get_drone_conf, config_path
 from modules.evo_alg.mapElites import load_alg
 from modules.live import Listener, pick_featured
 
-DT = 0.016   # sim1.py's time step
+DT = 0.016   # core.py's time step
 ZOOM = vis.METERS_TO_PIXELS                  # pixels per meter in the two follow cameras
 CAMERAS = ('Drone', 'Target', 'Whole course')
 SPEEDS  = (1, 2, 0.25, 0.5)
@@ -47,7 +48,7 @@ PARTS   = (('Score', hud.ORANGE), ('Closeness', hud.BLUE), ('Track', (150, 110, 
 
 
 class Relay:
-    """Stands in for sim1's network and hands over to newer brains at set ticks."""
+    """Stands in for the rig's network and hands over to newer brains at set ticks."""
     def __init__(self, brains):
         self.turns = [(start, brain(drones)) for start, drones, _ in brains]
         self.tick  = 0
@@ -65,7 +66,7 @@ def fly(brains, settings, seed, **info):
     start at tick k changes nothing before k: the drones keep their position and speed.
     Arrays are indexed [drone, course, tick]. Runs in a helper process, so the window stays smooth.
     """
-    sim1.brain = lambda _: Relay(brains)
+    rig_map.brain = lambda _: Relay(brains)
     featured   = brains[-1][1]
     featured, stats = sim(featured, settings, seed=seed, full_buffer=True, log_per_tick=True)
     rel = stats['tick_rel']                              # drone - target
@@ -81,7 +82,7 @@ def fly(brains, settings, seed, **info):
     step    = np.cumsum(touched, axis=2) - touched
     course  = np.arange(S)[None, :, None]
     target  = chain[course, step]
-    v_target = (target - chain[course, np.maximum(step - 2, 0)]) / (2 * DT)     # over 3 ticks, as in sim1.py
+    v_target = (target - chain[course, np.maximum(step - 2, 0)]) / (2 * DT)     # over 3 ticks, as in core.py
 
     # the replay buffer holds the network inputs of every tick before a crash, in order.
     # they contain the rest of the drone's state.
@@ -100,9 +101,9 @@ def fly(brains, settings, seed, **info):
     state = np.stack([pos, vel, angle, obs[..., 22], obs[..., 23], obs[..., 24],
                       obs[..., 25] + 1j * obs[..., 26]], axis=-1).astype(np.complex64)
 
-    # the score and the four parts sim1.py multiplies into it, each from 0 to 1 (before their floors)
+    # the score and the four parts core.py multiplies into it, each from 0 to 1 (before their floors)
     parts = np.stack([stats['tick_fit'] / DT, stats['tick_scale'] / DT * stats['tick_discount'], stats['tick_track'] / DT,
-                      stats['tick_effort'] / DT, 1 - (1 - stats['tick_smooth']) / 0.80])     # 0.80 = sim1.py's JERK_COST
+                      stats['tick_effort'] / DT, 1 - (1 - stats['tick_smooth']) / 0.80])     # 0.80 = core.py's JERK_COST
     parts = np.cumsum(parts, axis=-1) / K                          # running totals, 1 = perfect for the whole flight
 
     return {**info, 'brains': brains, 'settings': settings, 'seed': seed, 'state': state, 'target': target[:, :, :K], 'seen': seen[course, step][:, :, :K],
@@ -115,7 +116,7 @@ def fly(brains, settings, seed, **info):
 
 
 def scoring_vectors(flight, d, c, drone_conf):
-    """The velocities and thrust impulses sim1.py scores one flight against (same formulas)."""
+    """The velocities and thrust impulses core.py scores one flight against (same formulas)."""
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']
     pos, vel = flight['state'][d, c, :, 0], flight['state'][d, c, :, 1]
     delta = flight['target'][d, c] - pos

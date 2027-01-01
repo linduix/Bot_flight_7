@@ -1,5 +1,5 @@
 from modules.evo_alg.mapElites import load_alg
-from modules.simulation.sim1 import sim
+from modules.simulation.rig_map import sim
 import numpy as np
 import matplotlib.pyplot as plt
 import os
@@ -65,7 +65,7 @@ if __name__ == "__main__":
     dt                   = stats['dt']
     N, S, T              = tick_fit.shape
 
-    # best drone selection — uses SE-penalized fitness (matches sim1.sim's selection metric).
+    # best drone selection — uses SE-penalized fitness (matches rig_map.sim's selection metric).
     # episode totals are raw sums; the per-drone aggregation across seeds is what shifts.
     drone_fit_ema  = tick_fit.sum(axis=2)                            # (N, S) raw episode totals
     drone_mean_ema = drone_fit_ema.mean(axis=1)                      # (N,) raw mean
@@ -88,7 +88,7 @@ if __name__ == "__main__":
     effort_signal   = tick_effort  [best_d, best_s] / dt   # ema'd effort quality
     discount_signal = tick_discount[best_d, best_s]        # already a [0,1] factor, not dt-scaled
 
-    # score contributions (keep the constants in sync with sim1.py). pre-gate = the
+    # score contributions (keep the constants in sync with core.py). pre-gate = the
     # component's raw quality in [0,1] (what it achieved); post-gate = its actual
     # additive contribution to the per-tick score. the score is a product, so track adds
     # on top of closeness alone, and effort adds on top of both:

@@ -9,7 +9,7 @@ import numpy as np
 import pygame as pg
 
 from modules.batch_brain import brain
-from modules.simulation.sim1 import physics_update, get_drone_conf, config_path
+from modules.simulation.core import physics_update, get_drone_conf, config_path
 from modules.simulation.sim1_visual import (
     ParticlePool, build_drone_surf, build_thruster_surf,
     draw_drone, spawn_thruster_particles, world_to_screen,
@@ -97,7 +97,7 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
 
     drone_conf = get_drone_conf(config_path)
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']   # control authority for zem_a/zev_a cap
-    hover = drone_conf['M'] * abs(drone_conf['G']) / (2 * drone_conf['th_force'])  # throttle pre-spool (matches sim1)
+    hover = drone_conf['M'] * abs(drone_conf['G']) / (2 * drone_conf['th_force'])  # throttle pre-spool (matches core.py)
     Brain = brain(individuals) if individuals else None
     N = len(individuals)
     S = 1  # one trial per drone in showcase mode
@@ -110,7 +110,7 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
 
     # init state matrix (N, 6, S)
     state_matrix  = np.zeros((N, 7, S), dtype=complex)
-    state_matrix[:, 6, :] = hover + 1j * hover   # pre-spool throttle to hover (matches sim1)
+    state_matrix[:, 6, :] = hover + 1j * hover   # pre-spool throttle to hover (matches core.py)
     action_matrix = np.zeros((N, 4, S), dtype=float)
     prev_los      = None
     prev_target   = None   # the target 1 and 2 ticks ago
@@ -194,7 +194,7 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
                 state_matrix[i, 2, :] = np.random.uniform(-np.deg2rad(15), np.deg2rad(15))
                 state_matrix[i, 6, :] = hover + 1j * hover   # re-spool throttle to hover
 
-        # observations (27-input, mirrors sim1.py)
+        # observations (27-input, mirrors core.py)
         eps   = 1e-8
         angle = state_matrix[:, 2, :].real
 
@@ -216,7 +216,7 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
         vel = state_matrix[:, 1, :] * np.exp(-1j * angle)
         vel_mag = np.abs(vel); vel_u = vel / (vel_mag + eps)
 
-        # relative velocity (local), target vel from mouse motion over 3 ticks (mirrors sim1.py)
+        # relative velocity (local), target vel from mouse motion over 3 ticks (mirrors core.py)
         if prev_target is None:
             prev_target = prev_target2 = target
         v_target = (target - prev_target2) / (2 * dt)
@@ -254,7 +254,7 @@ def showcase(individuals, sector_coords, present, dt=1/60, listener=None):
         ang_vel   = state_matrix[:, 3, :].real
         t1_ang    = state_matrix[:, 4, :].real
         t2_ang    = state_matrix[:, 5, :].real
-        # actual integrated throttle level (slot 6), not the command — mirrors sim1
+        # actual integrated throttle level (slot 6), not the command — mirrors core.py
         t1_thrust = state_matrix[:, 6, :].real
         t2_thrust = state_matrix[:, 6, :].imag
 

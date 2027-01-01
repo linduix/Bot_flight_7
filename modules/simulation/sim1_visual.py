@@ -3,7 +3,7 @@ os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
 
 from modules.individual import Individual
 from modules.batch_brain import brain
-from modules.simulation.sim1 import physics_update, get_drone_conf, config_path, gen_target_chain, approach_speed
+from modules.simulation.core import physics_update, get_drone_conf, config_path, gen_target_chain, approach_speed
 import numpy as np
 import pygame as pg
 
@@ -218,23 +218,23 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
     N = len(individuals)
     S = 4  # trials per drone — only trial 0 is rendered; rest run "headlessly" so chains can be shown faintly
 
-    # physics MUST step at the same dt the controller was trained on (sim1.py dt=.016),
+    # physics MUST step at the same dt the controller was trained on (core.py dt=.016),
     # otherwise the high-gain policy mistimes and flies wonky. render still caps at 60fps;
     # playback ends up ~0.96x real-time, which is fine.
     dt = 0.016
 
-    # fitness constants (mirror sim1.py)
+    # fitness constants (mirror core.py)
     max_a = 2 * drone_conf['th_force'] / drone_conf['M']
     eps   = 1e-8
     floor = 0.5    # hover tolerance for the tracking scale, m/s
     effort_floor = 0.05 * max_a * dt  # 5% of the dv budget; min divisor so near-zero err_v doesn't demand impossible precision
 
-    # nested-headroom score knobs (mirror sim1.py; both in [0,1]).
+    # nested-headroom score knobs (mirror core.py; both in [0,1]).
     LAMBDA_BRIDGE = 0.7  # fraction of the (1-prox) distance headroom tracking may fill
     MU_BRIDGE     = 0.30  # fraction of the (1-track) tracking headroom effort may fill
     TAU_EFFORT    = 0.35  # s, time over which effort asks for leftover velocity error to be closed
 
-    # scale shape: f(x) = 1/(K·(x+A)) − A, mirrors sim1.py.
+    # scale shape: f(x) = 1/(K·(x+A)) − A, mirrors core.py.
     SCALE_A = 1.0 / 15.0
     SCALE_K = 225.0 / 16.0
     inv_L   = 1.0 / settings['length']
@@ -252,7 +252,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
 
     state_matrix = np.zeros((N, 7, S), dtype=complex)
     state_matrix[:, 0, :] = 0j
-    # pre-spool throttles to hover (mirror sim1.py) so rate-command policies start viable
+    # pre-spool throttles to hover (mirror core.py) so rate-command policies start viable
     hover = drone_conf['M'] * abs(drone_conf['G']) / (2 * drone_conf['th_force'])
     state_matrix[:, 6, :] = hover + 1j * hover
 
@@ -281,7 +281,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
     crashed = np.zeros((N, S), dtype=bool) # latched flag: drone has flown out of bounds
     crash_dist = 1.5 * settings['length']  # crash threshold: 1.5x chain length away from target
 
-    # time-pressure discount (mirror sim1.py): ticks since last touch, resets on touch;
+    # time-pressure discount (mirror core.py): ticks since last touch, resets on touch;
     # score scaled by touch_gamma ** ticks_since_touch (halves every 1/3 of the episode).
     ticks_since_touch = np.zeros((N, S), dtype=np.int64)
     halflife_ticks    = max(1.0, np.ceil(settings['limit'] / dt) / 3.0)
@@ -292,7 +292,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
     prev_vel = None
     prev_ideal_vel = None
 
-    # single-pole EMAs over the score components (mirrors sim1.py). effort uses a long K=16
+    # single-pole EMAs over the score components (mirrors core.py). effort uses a long K=16
     # window, tracking a tight K=4 window (noisy velocity error, but responsive). both
     # seeded at 1.0 so a startup transient doesn't punish a smooth controller.
     K_effort     = 16
@@ -335,7 +335,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         if quit_early:
             break
 
-        # alive mask — see sim1.py for rationale. fully-dead drones are skipped from
+        # alive mask — see core.py for rationale. fully-dead drones are skipped from
         # physics + brain to save compute.
         alive_drones = ~crashed.all(axis=1)
         if not alive_drones.any():
@@ -362,7 +362,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         idx = np.minimum(ticks, tick_pos.shape[1] - 1)           # (N, S)
         target = tick_pos[arangeS, idx]                          # (N, S)
 
-        # MAKE OBSERVATION ARRAY (27 inputs, mirror sim1.py) -------------------------------
+        # MAKE OBSERVATION ARRAY (27 inputs, mirror core.py) -------------------------------
         angle        = state_matrix[:, 2, :].real
         delta_world  = target - state_matrix[:, 0, :]
         delta_local  = delta_world * np.exp(-1j * angle)
@@ -382,7 +382,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         vel_u   = vel / (vel_mag + eps)
 
         # --- relative velocity (drone - target, local) ---
-        # target velocity over 3 ticks (mirror sim1.py)
+        # target velocity over 3 ticks (mirror core.py)
         prev_idx       = np.maximum(idx - 2, 0)
         v_target       = (target - tick_pos[arangeS, prev_idx]) / (2 * dt)
         v_target_local = v_target * np.exp(-1j * angle)
@@ -443,7 +443,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         touching = dist < 0.5
         toggle |= touching
 
-        # time-pressure counter: reset on touch, else increment (mirror sim1.py).
+        # time-pressure counter: reset on touch, else increment (mirror core.py).
         ticks_since_touch = np.where(touching, 0, ticks_since_touch + 1)
         discount          = touch_gamma ** ticks_since_touch
 
@@ -452,7 +452,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         # episode total zeroed at the end of the sim — not just post-crash ticks.
         crashed |= dist > crash_dist
 
-        # FITNESS (nested-headroom cascade: distance > tracking > effort; mirror sim1.py) --
+        # FITNESS (nested-headroom cascade: distance > tracking > effort; mirror core.py) --
         # SHARED ideal velocity (used by both components)
         v_tgt_par    = (v_target * np.conj(los_u)).real
         ideal_vel    = v_target + approach_speed(dist, los_u, drone_conf) * los_u
@@ -462,13 +462,13 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         track_scale = np.maximum(np.abs(ideal_vel), floor)
         track_raw   = np.clip(1.0 - (track_err / track_scale) ** 2, 0.0, 1.0)
 
-        # single-pole EMA on tracking (K=4; mirrors sim1.py) — smooths noisy velocity error.
+        # single-pole EMA on tracking (K=4; mirrors core.py) — smooths noisy velocity error.
         ema_track = alpha_track * track_raw + (1.0 - alpha_track) * ema_track
         track = ema_track
 
-        # EFFORT component (regime-aware projection match) — mirrors sim1.py
+        # EFFORT component (regime-aware projection match) — mirrors core.py
         v_free = prev_vel + -9.81j * dt
-        # per-tick impulse capacity = max_a * dt (mirrors sim1.py; slew factor dropped).
+        # per-tick impulse capacity = max_a * dt (mirrors core.py; slew factor dropped).
         dv = max_a * dt
 
         # follow this tick's change in ideal_vel right away, close leftover velocity error over
@@ -486,21 +486,21 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         effort_divisor   = np.maximum(ideal_projection, effort_floor)
 
         prev_vel   = vel_world
-        # 2-D miss vs the capped ideal vector (mirrors sim1.py; charges perpendicular waste).
+        # 2-D miss vs the capped ideal vector (mirrors core.py; charges perpendicular waste).
         effort_err = np.abs(actual_dv - ideal_effort)
         effort_raw = np.clip(1.0 - (effort_err / effort_divisor) ** 2, 0.0, 1.0)  # raw, criticality gate removed
 
-        # single-pole EMA over the raw effort score (window K=16; mirrors sim1.py).
+        # single-pole EMA over the raw effort score (window K=16; mirrors core.py).
         ema_effort = alpha_effort * effort_raw + (1.0 - alpha_effort) * ema_effort
         effort     = ema_effort
 
-        # FINAL = nested-headroom cascade (mirror sim1.py): prox is the floor, tracking
+        # FINAL = nested-headroom cascade (mirror core.py): prox is the floor, tracking
         # spends only the (1-prox) headroom, effort spends only the (1-track) sub-headroom.
         x_norm = dist * inv_L
         prox = np.maximum(0.0, 1.0 / (SCALE_K * (x_norm + SCALE_A)) - SCALE_A)
 
         bridge = track + MU_BRIDGE * (1.0 - track) * effort
-        # time-pressure discount scales the whole score (mirror sim1.py).
+        # time-pressure discount scales the whole score (mirror core.py).
         score  = (prox + LAMBDA_BRIDGE * (1.0 - prox) * bridge) * discount
         fitness     += dt * score
         track_velo  += dt * track                       # ema track quality
@@ -642,7 +642,7 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         var_acti = np.zeros(N)
 
     if update_fitness:
-        # SE-penalized fitness (mean - std/sqrt(S)) — matches sim1.sim's selection metric.
+        # SE-penalized fitness (mean - std/sqrt(S)) — matches rig_map.sim's selection metric.
         # note: visual sim uses S=4 so SE is a coarser estimate than training's S=32.
         per_seed_mean = fitness.mean(axis=1)
         per_seed_std  = fitness.std (axis=1)

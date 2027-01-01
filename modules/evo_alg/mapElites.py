@@ -7,7 +7,7 @@ import numpy as np
 import tomllib
 import os
 from modules.evo_alg.critic import Critic, accuracy, learn, load_critics, save_critics
-from modules.simulation.sim1 import CRITIC_EXTRAS
+from modules.simulation.rig_map import CRITIC_EXTRAS
 
 DROP_EVERY = 5     # generations between dropping the weakest arm
 PATIENCE   = 10    # generations a new arm is safe from that

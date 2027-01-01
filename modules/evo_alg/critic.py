@@ -6,7 +6,7 @@ import os
 from modules.individual import Individual
 from typing import TYPE_CHECKING
 import tomllib
-from modules.simulation.sim1 import CRITIC_EXTRAS, sim
+from modules.simulation.rig_map import CRITIC_EXTRAS, sim
 
 if TYPE_CHECKING:    # only the editor reads this, so mapElites and critic don't import each other in a circle
     from modules.evo_alg.mapElites import ReplayBuffer

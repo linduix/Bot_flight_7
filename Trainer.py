@@ -5,7 +5,7 @@ os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
 from modules.evo_alg.mapElites import algorithm
 from modules.checkpoint import save, load
-from modules.simulation.sim1 import sim, parallel_sim
+from modules.simulation.rig_map import sim, parallel_sim
 from modules.live import Broadcaster
 from multiprocessing.pool import Pool
 import numpy as np
