@@ -454,7 +454,8 @@ class World:
         prev_los  = los_u if self.prev_los is None else self.prev_los
         # los rate in LOCAL frame = inertial los rate - drone angular velocity
         # (los_u stays world for the calc; only the obs value is converted to body)
-        los_rate = np.tanh((np.angle(los_u / prev_los) / self.dt - self.state[:, 3, :].real) / 3.0)
+        # conj, not a division: exactly on the target prev_los is 0, and 0 / 0 would turn the drone into nan
+        los_rate = np.tanh((np.angle(los_u * np.conj(prev_los)) / self.dt - self.state[:, 3, :].real) / 3.0)
         self.los = los_u                           # step() turns this into prev_los
 
         # --- self velocity (local) ---

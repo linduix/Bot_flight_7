@@ -373,7 +373,8 @@ def sim(individuals: list[Individual], settings, seed=None, featured=None, updat
         los_local = delta_local / (dist + eps)
         if prev_los is None:
             prev_los = los_u
-        los_rate = np.tanh((np.angle(los_u / prev_los) / dt - state_matrix[:, 3, :].real) / 3.0)
+        # conj, not a division: exactly on the target prev_los is 0, and 0 / 0 would turn the drone into nan
+        los_rate = np.tanh((np.angle(los_u * np.conj(prev_los)) / dt - state_matrix[:, 3, :].real) / 3.0)
         prev_los = los_u
 
         # --- self velocity (local) ---
