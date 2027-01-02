@@ -4,6 +4,6 @@ import os
 
 if os.path.isfile(save_path):
     alg, _, _ = load_alg(save_path)
-    alg.show()
+    alg.finish()
 else:
     print('Archive Not Found')

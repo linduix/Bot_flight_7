@@ -179,6 +179,8 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
     # redrawn at the start of each row and stays the same in between. all their trials are recorded.
     rec_rng   = np.random.default_rng()         # own generator, so recording never changes the courses or gusts
     explorers = np.flatnonzero([any(ind.explore) for ind in individuals])
+    if settings.get('mode') == 'check':         # a check flies everyone plainly
+        explorers = explorers[:0]
     if explorers.size:
         nudge_size = np.array([individuals[i].explore for i in explorers], dtype=np.float32)[:, :, None]  # (E, 4, 1)
     recorded = rec_rng.random((N, S)) < share
@@ -307,7 +309,17 @@ def sim(individuals: list[Individual], settings, seed=None, full_buffer: bool = 
 
     return individuals, stats_out
 
-def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, full_buffer: bool = False) -> tuple[list[Individual], dict]:
+def parallel_sim(indivs: list[Individual], settings, Mpool: Pool) -> tuple[list[Individual], dict]:
+    """Fly a population spread over the CPU cores. settings['mode'] says what for:
+      'train'  explorers get their nudges, and flights are recorded for the critic
+      'check'  everyone flies plainly and nothing is recorded
+      'probe'  the critic accuracy check: everyone flies once per (seed, probe) in settings['probes']"""
+    mode = settings['mode']
+    if mode == 'probe':
+        jobs    = [(indivs, settings, seed, False, False, 0.0, probe) for seed, probe in settings['probes']]
+        results = Mpool.starmap(sim, jobs, chunksize=1)
+        return indivs, {'probes': [stats['probe'] for _, stats in results]}
+
     # most replay rows to keep from this call
     with open(config_path, 'rb') as f:
         cfg = tomllib.load(f)
@@ -319,10 +331,10 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     chunks = [indivs[i:i + chunk_size] for i in range(0, pop, chunk_size)]
 
     # explorers' flights are always recorded, and as many flights of all the other drones, spread over them:
-    # half and half, however many critic arms there are. no explorers = not a training flight, so nothing is recorded.
-    n_expl = sum(any(ind.explore) for ind in indivs)
-    share  = 0.0 if full_buffer else min(1.0, n_expl / max(1, pop - n_expl))
-    args = [(chunk, settings, seed, full_buffer, False, share) for chunk in chunks]
+    # half and half, however many critic arms there are. no explorers = nothing is recorded.
+    n_expl = sum(any(ind.explore) for ind in indivs) if mode == 'train' else 0
+    share  = min(1.0, n_expl / max(1, pop - n_expl))
+    args = [(chunk, settings, settings['seed'], False, False, share) for chunk in chunks]
     chunk_results = Mpool.starmap(sim, args)
 
     scored = []
@@ -352,7 +364,7 @@ def parallel_sim(indivs: list[Individual], settings, Mpool: Pool, seed=None, ful
     # compile replay buffers across chunks. None when nothing was recorded.
     stats['buffer'] = np.concatenate(buffer_chunks, axis=0) if buffer_chunks else None
     # over the limit: keep a random share, so every flight and moment stays equally likely
-    if stats['buffer'] is not None and not full_buffer and len(stats['buffer']) > tuples_per_gen:
+    if stats['buffer'] is not None and len(stats['buffer']) > tuples_per_gen:
         keep = np.random.default_rng().choice(len(stats['buffer']), size=tuples_per_gen, replace=False)
         stats['buffer'] = stats['buffer'][keep]
     # if stats['buffer'] is not None:

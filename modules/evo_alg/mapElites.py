@@ -6,13 +6,20 @@ from typing import cast
 import numpy as np
 import tomllib
 import os
-from modules.evo_alg.critic import Critic, accuracy, learn, load_critics, save_critics
+from modules.evo_alg.critic import Critic, accuracy, accuracy_flights, learn, load_critics, save_critics
 from modules.simulation.rig_map import CRITIC_EXTRAS
 
 DROP_EVERY = 5     # generations between dropping the weakest arm
 PATIENCE   = 10    # generations a new arm is safe from that
 ARM_WINDOW = 100   # generations the live view's arm numbers cover
 RUN_POINTS = 200   # most points in the whole-run history
+# CHECKS: every so many gens the normal loop pauses and flies something else, see checks_due()
+CRITIC_EVERY  = 25             # measure how accurate the critics are
+RESCORE_EVERY = 10             # new courses: fly the archive again, so no score outlives the seed it came from
+REBUILD_EVERY = 50             # test the progress, then re-score and also put every drone in its cell again
+
+MAX_LENGTH = 75                # m, the courses stop getting longer here
+
 ACCURACY_CHECKS = 4            # critic accuracy checks averaged for the viewport, one is too noisy
 
 
@@ -187,13 +194,14 @@ class ReplayBuffer():
         return self.data[self.rng.integers(0, self.size, size=n)]
 
 class algorithm():
-    def __init__(self, resolution) -> None:
+    def __init__(self, resolution=10) -> None:
         self.gen = 0
         self.archive = Archive(resolution)
 
         # flight records from the sim. survives reset(), not saved in checkpoints.
         with open('config.toml', 'rb') as f:
             config = tomllib.load(f)
+        self.population = config['trainer']['population']
         layers = config['network']['layers']
         critic = config['critic']
         self.buffer = ReplayBuffer(cap   = int(critic['buffer_cap'] * critic['tuples_per_gen']),
@@ -233,7 +241,98 @@ class algorithm():
         self.run_history = RunHistory(1)      # gen 0 is the random bootstrap
         self.critic_accuracy: list[tuple[float, float]] = []    # newest last: (actions, situations), see accuracy()
 
-    def propose(self, qty, Mpool=None) -> tuple[ list[Individual], dict ]:
+        # the courses, starting at the easiest stage
+        self.limit         = 10.0      # s per flight
+        self.length        = 10.0      # m, longest course
+        self.perturbations = False     # random starts and wind gusts
+        self.stage         = 0         # how often the courses got harder
+        self.progress      = None      # last progress test of this stage
+        self.train_seed    = int(np.random.randint(0, 100))    # courses the drones train on
+        self.eval_seed     = int(np.random.randint(0, 100))    # courses of the progress test, fixed for a stage
+
+        self.checks: list[str] = []    # checks to fly before the next generation
+        self.round_log = ''
+        self.was_check = False
+
+    def settings(self) -> dict:
+        return {'limit': self.limit, 'length': self.length, 'perturbations': self.perturbations,
+                'curriculum_progress': self.stage}
+
+    # ONE ROUND: propose() -> the rig flies the drones with these settings -> update().
+    # normally a round is a generation. while checks are waiting, a round is the first of them instead:
+    # its results go to finish_check() only, and neither gen nor the training moves.
+    def propose(self) -> tuple[list[Individual], dict]:
+        if self.checks:
+            return self.propose_check(self.checks[0])
+        drones, self.proposed = self.propose_generation(self.population)
+        return drones, {**self.settings(), 'seed': self.train_seed, 'mode': 'train'}
+
+    def update(self, drones: list[Individual], sim_stats: dict):
+        self.was_check = bool(self.checks)
+        if self.checks:
+            self.round_log = self.finish_check(self.checks[0], drones, sim_stats)
+            self.checks.pop(0)
+            return
+        stats = self.update_generation(drones, sim_stats)
+        self.round_log = self.generation_log(self.proposed, sim_stats, stats)
+        self.checks = self.checks_due()
+
+    def checks_due(self) -> list[str]:
+        # in the order they fly. a longer course has to be decided before the rebuild scores on it
+        due = []
+        if self.gen % CRITIC_EVERY == 0:
+            due.append('critic')
+        if self.gen % REBUILD_EVERY == 0:
+            due += ['test', 'rebuild']      # the rebuild re-scores too
+        elif self.gen % RESCORE_EVERY == 0:
+            due.append('rescore')
+        return due
+
+    def propose_check(self, check) -> tuple[list[Individual], dict]:
+        settings = {**self.settings(), 'mode': 'check'}
+        if check == 'critic':
+            drones, probes = accuracy_flights(self.elites())
+            return drones, {**settings, 'mode': 'probe', 'probes': probes}
+        if check == 'test':
+            return self.elites(top=10), {**settings, 'seed': self.eval_seed}
+        self.train_seed = int(np.random.randint(0, 100))        # rescore and rebuild
+        return self.elites(), {**settings, 'seed': self.train_seed}
+
+    def finish_check(self, check, drones, sim_stats) -> str:
+        # returns a line for the log
+        if check == 'critic':
+            self.critic_accuracy = (self.critic_accuracy + [accuracy(self.critics, sim_stats['probes'])])[-ACCURACY_CHECKS:]
+            actions, situations  = self.critic_accuracy[-1]
+            return f'  critic:     better action picked {actions:.1%} (guessing 50%) | situations correlation {situations:.2f}'
+        if check == 'test':
+            return self.judge_progress(sim_stats['fit_mean'])
+        if check == 'rebuild':
+            self.reset(drones)
+        else:
+            self.rescore(drones)
+        return f'  {check}:    {len(drones)} drones on new courses, train_seed {self.train_seed}'
+
+    def judge_progress(self, progress) -> str:
+        # the courses get harder when the best drones stopped improving: less than 1% since the last test.
+        # the first test of a stage only records the baseline. no steps once length is maxed.
+        # the test has its own fixed courses, so changing train seeds don't blur it.
+        last = self.progress
+        line = f"  gate:       eval_progress {progress:.3f} (prev {'none' if last is None else f'{last:.3f}'})"
+        if last is None or last <= 0 or self.length >= MAX_LENGTH or (progress - last) / last >= 0.01:
+            self.progress = progress
+            return line
+
+        self.length *= 1.05
+        self.stage  += 1
+        if self.stage >= 2:
+            self.perturbations = True
+        self.eval_seed = int(np.random.randint(0, 100))
+        self.progress  = None
+        self.bandit    = MAB(list(self.bench.keys()))    # what it learned about each arm is out of date
+        return line + (f"\n  -> curriculum transition: length={self.length:.2f}  progress={self.stage}  "
+                       f"perturbations={self.perturbations}  new eval_seed={self.eval_seed}")
+
+    def propose_generation(self, qty) -> tuple[ list[Individual], dict ]:
         # initial bootsrap
         self.batch_size = qty
         if self.gen == 0:
@@ -293,7 +392,7 @@ class algorithm():
         filled = np.argwhere(np.isfinite(self.archive.fit)).tolist()
         return [(r, c) for r, c in filled if (r, c) not in taken]
 
-    def update(self, individuals: list[Individual], sim_stats: dict):
+    def update_generation(self, individuals: list[Individual], sim_stats: dict) -> dict:
         self.buffer.add(sim_stats.get('buffer'))
 
         bandit_score = {k: 0.0 for k in self.bench.keys()}
@@ -443,15 +542,6 @@ class algorithm():
         self.gen += 1
         return stats
 
-    def check(self, settings, Mpool) -> str:
-        # measure how accurate the critics are. changes nothing about the training. returns a line for the log
-        drones = self.elites()
-        if not drones:
-            return ''
-        self.critic_accuracy = (self.critic_accuracy + [accuracy(self.critics, drones, settings, Mpool)])[-ACCURACY_CHECKS:]
-        actions, situations  = self.critic_accuracy[-1]
-        return f'  critic:     better action picked {actions:.1%} (guessing 50%) | situations correlation {situations:.2f}'
-
     def elites(self, top=None) -> list[Individual]:
         # drones held in the archive, in grid order. top=n gives only the n fittest, worst first.
         drones = self.archive.indv[np.isfinite(self.archive.fit)]
@@ -477,17 +567,16 @@ class algorithm():
             i.parent_idx = None
             self.archive.insert(i)
 
-    def new_stage(self):
-        # the task got harder: what the bandit learned about each arm is out of date
-        self.bandit = MAB(list(self.bench.keys()))
-
     def state(self) -> dict:
         # what a checkpoint keeps
         return {'archive': self.archive, 'gen': self.gen, 'arm_history': self.arm_history,
                 'run_history': vars(self.run_history),
-                'critic_accuracy': self.critic_accuracy}
+                'critic_accuracy': self.critic_accuracy,
+                'settings': self.settings(), 'seed': (self.train_seed, self.eval_seed),
+                'progress': self.progress, 'checks': self.checks}
 
-    def load_state(self, data: dict):
+    def load_state(self, data: dict, reset_difficulty=False):
+        # reset_difficulty: keep the drones, gen and seeds, but restart the courses from the easiest stage
         # new checkpoints store only the archive + gen; old ones store the whole alg
         res = self.archive.res
         self.archive     = data['archive'] if 'archive' in data else data['alg'].archive
@@ -504,6 +593,29 @@ class algorithm():
             for gen in self.arm_history:
                 self.run_history.add({k: gain for k, (_, _, gain) in gen.items()})
 
+        seed = data['seed']
+        if isinstance(seed, (int, np.integer)):     # the oldest checkpoints had a single seed
+            seed = (seed, np.random.randint(0, 100))
+        self.train_seed, self.eval_seed = int(seed[0]), int(seed[1])
+
+        # checks that were still waiting. older checkpoints were saved after the test and before the re-score
+        self.checks = list(data['checks']) if 'checks' in data else [
+            c for c in self.checks_due() if c in ('rescore', 'rebuild')]
+        if reset_difficulty:        # the saved scores come from the old difficulty
+            if not {'rescore', 'rebuild'} & set(self.checks):
+                self.checks.append('rescore')
+        else:
+            settings = data['settings']
+            self.limit, self.length = settings['limit'], settings['length']
+            self.perturbations = settings.get('perturbations', False)
+            self.stage         = settings.get('curriculum_progress', 0)
+            self.progress      = data.get('progress')
+
+    def report(self) -> tuple:
+        # what there is to tell about the last round: text for the log, and the function that makes
+        # the live viewer's data (None after a check, which has nothing new to show)
+        return self.round_log, None if self.was_check else self.live_view
+
     def live_view(self) -> tuple:
         # drones for the live viewer, their (row, col) on its 3x3 screen, and the alg's own stats
         featured, coords, _ = pick_featured(self.archive.indv)
@@ -515,7 +627,9 @@ class algorithm():
             arm_stats[k] = {**last, 'flown': flown, 'got_in': got_in, 'gain': gain}
             if k == 'critic':
                 arm_stats[k]['all_made'] = last['made'] * self.arm_size[k]    # with the drones that don't count
-        stats = {'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
+        stats = {'gen': int(self.gen), 'length': float(self.length), 'limit': float(self.limit),
+                 'perturbations': bool(self.perturbations), 'seed': int(self.train_seed),
+                 'best': float(np.max(self.archive.fit)), 'coverage': float(coverage),
                  'arms': arm_stats, 'arm_gens': len(self.arm_history),
                  'arm_run': {'start': self.run_history.start,
                              'gains': {k: [round(p.get(k, 0.0), 4) for p in self.run_history.points] for k in arm_stats}},
@@ -527,8 +641,7 @@ class algorithm():
             stats['critic_accuracy'] = np.mean(self.critic_accuracy, axis=0).tolist()    # [actions, situations]
         return featured, coords, stats
 
-    def log(self, propose_stats, update_stats) -> tuple[str, str]:
-        # the alg's own lines of the generation log: (propose, update)
+    def generation_log(self, propose_stats, sim_stats, update_stats) -> str:
         best = update_stats['archive_best'] if update_stats['archive_best'] is not None else 0.0
         cov  = update_stats['coverage']
         disc = update_stats['discoveries']
@@ -538,11 +651,15 @@ class algorithm():
         active_str = f"active {ps['active']}  " + '  '.join(f"{k} {v}" for k, v in ps.items() if k != 'active')
         score_str  = ' | '.join(f"{k} {v:>6.2f}" for k, v in update_stats['bandit_score'].items())
 
-        return (f"  propose:    {active_str}",
+        return (f"  propose:    {active_str}\n"
+                f"  sim:        fit_mean {sim_stats['fit_mean']:>6.3f} | fit_max {sim_stats['fit_max']:>6.3f}\n"
                 f"  update:     coverage {cov:>4.2f} | discoveries {disc:>4d} | updates {upd:>4d} | best {best:>6.3f}\n"
-                f"              improvement: {score_str}")
+                f"              improvement: {score_str}\n"
+                f"  curriculum: length {self.length:>5.2f} | limit {self.limit:>5.2f} | progress {self.stage} | "
+                f"perturbations {self.perturbations} | train_seed {self.train_seed} | eval_seed {self.eval_seed}")
 
-    def show(self):
+    def finish(self):
+        # training ended: show the archive
         import matplotlib.pyplot as plt
         occ_mask = self.archive.fit > -np.inf
         extent   = [self.archive.xrange[0], self.archive.xrange[1],
@@ -576,11 +693,11 @@ def load_alg(path) -> tuple:
     # reconstruct a fresh algorithm with the saved archive + gen restored, at the
     # archive's own resolution. for viz/diagnostic scripts that just want the
     # checkpoint's state without forcing a resolution.
-    data, settings, seed = checkpoint.load(path)
+    data = checkpoint.load(path)
     archive = data['archive'] if 'archive' in data else data['alg'].archive
     alg = algorithm(archive.res)
     alg.load_state(data)
-    return alg, settings, seed
+    return alg, alg.settings(), (alg.train_seed, alg.eval_seed)
 
 import signal as _signal
 def _worker_init():

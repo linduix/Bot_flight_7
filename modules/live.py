@@ -81,7 +81,7 @@ class Broadcaster:
             print(f'Live view off, training continues: {e}', flush=True)
 
     def send(self, view, stats):
-        # view: function returning (drones, coords, stats of its own), such as alg.live_view
+        # view: function returning (drones, coords, stats of its own), from alg.report()
         if self.sock is None:
             return
         try:
